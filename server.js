@@ -351,13 +351,37 @@ app.get('/api/dashboard', async (req, res) => {
 
 // ─── MRPeasy CSV Parser (shared) ─────────────────────────────────────────────
 
+// Zeichenweiser Parser statt Zeilen-Split: MRPeasy-Exporte k\u00F6nnen Felder mit
+// eingebetteten Zeilenumbr\u00FCchen enthalten (z.B. "Zugewiesen an" bei
+// Fertigungsauftr\u00E4gen, "Lieferant" bei Artikeln, Positionsnotizen bei
+// Bestellungen) \u2014 ein einfacher Split an "\n" zerrei\u00DFt solche Datens\u00E4tze.
+// An echten Exporten verifiziert (27.11.2026): articles_*.csv (18 von 1429
+// Zeilen betroffen) und purchase_orders_*.csv (30 von 396) hatten dadurch
+// nachweislich falsch zugeordnete Spalten; stock_lots_*.csv und parts_*.csv
+// waren an denselben Exporten unauff\u00E4llig. Identische Logik wie die bereits
+// bew\u00E4hrte I.parse-Funktion aus den MRPeasy-Browser-Skripten.
+function parseCsvRobust(text) {
+  const rows = [];
+  let row = [], f = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; }
+      else f += c;
+    } else if (c === '"') q = true;
+    else if (c === ';') { row.push(f); f = ''; }
+    else if (c === '\n') { row.push(f); rows.push(row); row = []; f = ''; }
+    else if (c !== '\r') f += c;
+  }
+  if (f || row.length) { row.push(f); rows.push(row); }
+  return rows.filter(r => r.length > 1 || r[0] !== '');
+}
+
 function parseMrpCsv(buffer) {
   const text = buffer.toString('utf8').replace(/^\uFEFF/, '');
-  const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-  if (!lines.length) throw new Error('Leere Datei');
-  const parseRow = l => l.split(';').map(v => v.replace(/^"|"$/g, '').trim());
-  const headers = parseRow(lines[0]);
-  return { headers, rows: lines.slice(1).map(parseRow) };
+  const rows = parseCsvRobust(text);
+  if (!rows.length) throw new Error('Leere Datei');
+  return { headers: rows[0], rows: rows.slice(1) };
 }
 
 // ─── MRPeasy CSV Upload ───────────────────────────────────────────────────────
@@ -1703,11 +1727,13 @@ app.post('/api/upload-purchase-orders', upload.single('file'), (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'Keine Datei' });
     const text = req.file.buffer.toString('utf8').replace(/^﻿/, '');
-    const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-    if (!lines.length) return res.status(400).json({ error: 'Leere Datei' });
+    // parseCsvRobust statt Zeilen-Split: an einem echten Export verifiziert
+    // (27.11.2026, purchase_orders_20261127.csv) — 30 von 396 Zeilen hatten
+    // durch eingebettete Zeilenumbrüche in Feldern falsch zugeordnete Spalten.
+    const rows = parseCsvRobust(text);
+    if (!rows.length) return res.status(400).json({ error: 'Leere Datei' });
 
-    const parseRow = l => l.split(';').map(v => v.replace(/^"|"$/g, '').trim());
-    const headers = parseRow(lines[0]);
+    const headers = rows[0];
     const idx = name => headers.indexOf(name);
 
     const iNr       = idx('Nummer');
@@ -1733,8 +1759,8 @@ app.post('/api/upload-purchase-orders', upload.single('file'), (req, res) => {
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const incoming = {}; // Artikelnr. (AXY oder -9-SKU) → { sku, name, totalKg, lieferant, orders[] }
 
-    for (let i = 1; i < lines.length; i++) {
-      const cols   = parseRow(lines[i]);
+    for (let i = 1; i < rows.length; i++) {
+      const cols   = rows[i];
       const status = iStatus >= 0 ? cols[iStatus] : '';
       if (!OFFENE_PO_STATI.has(status)) continue;
 
@@ -1784,28 +1810,10 @@ app.get('/api/purchase-orders', (req, res) => res.json(loadPurchaseOrders()));
 // Ertrag offener Demontage-MOs zählt wie eine offene Bestellung im Pool;
 // 3) MOs mit Kundenauftrags-Bezug bekommen Priorität 1 im Produktionsbacklog.
 // Spalte heißt "Kundenaufträge" (Plural) — an einem echten Export verifiziert
-// (27.11.2026). Dieser Export hat außerdem Felder mit eingebetteten Zeilen-
-// umbrüchen (z.B. "Zugewiesen an") — ein einfacher Zeilen-Split hätte über
-// 60 % der Datensätze zerrissen (getestet). Deshalb zeichenweiser Parser statt
-// Zeilen-Split, identisch zur bereits bewährten I.parse-Logik aus den
-// MRPeasy-Browser-Skripten.
-function parseCsvRobust(text) {
-  const rows = [];
-  let row = [], f = '', q = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (q) {
-      if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; }
-      else f += c;
-    } else if (c === '"') q = true;
-    else if (c === ';') { row.push(f); f = ''; }
-    else if (c === '\n') { row.push(f); rows.push(row); row = []; f = ''; }
-    else if (c !== '\r') f += c;
-  }
-  if (f || row.length) { row.push(f); rows.push(row); }
-  return rows.filter(r => r.length > 1 || r[0] !== '');
-}
-
+// (27.11.2026). Nutzt parseCsvRobust (oben, gemeinsam mit parseMrpCsv) statt
+// eines einfachen Zeilen-Split, da dieser Export Felder mit eingebetteten
+// Zeilenumbrüchen hat (z.B. "Zugewiesen an") — ein einfacher Split hätte über
+// 60 % der Datensätze zerrissen (getestet).
 app.post('/api/upload-production-orders', upload.single('file'), (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'Keine Datei' });
@@ -2780,10 +2788,18 @@ async function buildWochenplanungData(reqDays) {
         const enRoute      = Math.max(0, (trData.shipped || 0) - (trData.received || 0));
         const atFba        = (fbaItem.fbaStock || 0) + (fbaItem.fbaReserved || 0);
         const effRec       = Math.max(0, recommendation - atFba - enRoute);
+        // Offene, noch nicht fertige MOs ohne Kundenauftragsbezug (reine
+        // Lagerauffüllung) decken einen Teil des FBA-Bedarfs schon ab — sonst
+        // würde ein erneuter Wochenlauf dieselbe Menge nochmal vorschlagen,
+        // solange die alte MO noch läuft. Gleiches Prinzip wie bei der FBM-
+        // Produktion oben (moOpenQtyGeneralOf), CO-gebundene MOs bewusst nicht
+        // mitgerechnet (die sind für einen Kundenauftrag reserviert, nicht
+        // für den allgemeinen FBA-Puffer).
+        const effRecNetted = Math.max(0, effRec - moOpenQtyGeneralOf(primarySku));
         // Ganzzahlig: sendNow abgerundet (nie mehr versenden als sicher auf
         // Lager ist), newProd deckt den Rest danach ab (ggf. 1 Stk. mehr).
-        const sendNow      = Math.floor(Math.min(sendableNow, effRec));
-        const newProd      = Math.ceil(Math.max(0, effRec - sendNow));
+        const sendNow      = Math.floor(Math.min(sendableNow, effRecNetted));
+        const newProd      = Math.ceil(Math.max(0, effRecNetted - sendNow));
 
         // Dringend = es muss noch produziert werden UND Amazons eigener Bestand
         // reicht nur noch für < 21 Tage (gleiche Schwelle wie die Lagerampel
@@ -3036,21 +3052,34 @@ async function buildWochenplanungData(reqDays) {
         const kritischeReichweite = p.reichweiteWochen !== null && p.reichweiteWochen < targetWeeks;
         const prioritaet = p.hatKundenauftrag ? 1 : (istSchnelldreher && kritischeReichweite) ? 2 : 4;
 
+        // bereitsOffenStk/offeneMoNummern = schon als MO angelegt — NICHT
+        // erneut anlegen (siehe Rückmeldung). neuAnzulegenStk ist davon
+        // unabhängig der tatsächliche, noch fehlende Produktionsbedarf
+        // (rawNeed berücksichtigt moOpenQtyCo bewusst nicht, s.o. bei dessen
+        // Berechnung) — beide Zahlen bleiben getrennt sichtbar, damit der
+        // Cowork-Lauf pro Teilmenge weiß, was zu tun ist.
+        const bereitsOffenStk = p.moOpenQtyCo;
+        const offeneMoNummern = moOrdersOf(p.sku).filter(o => o.co).map(o => o.moNr);
+        const neuAnzulegenStk = p.prodNeed;
+        if (bereitsOffenStk <= 0 && neuAnzulegenStk <= 0) continue;
+
         produktionsbacklog.push({
           prioritaet,
           familyKey:    f.familyKey,
           rohwareName:  f.rohwareName,
           sku:          p.sku,
-          menge:        hatNeuenBedarf ? p.prodNeed : p.moOpenQtyCo,
+          bereitsOffenStk,
+          offeneMoNummern,
+          neuAnzulegenStk,
           fuellrateProStunde: p.fuellrateProStunde || 0,
           zweck:        p.hatKundenauftrag ? 'Kundenauftrag' : 'Zielreichweite',
-          herkunft:     hatNeuenBedarf ? 'neu' : 'offene MO',
         });
       }
       // FBA-Neuproduktion gehört komplett in den Backlog, nicht nur die
       // dringenden Fälle — sonst fehlt sichtbarer Produktionsbedarf.
       // Dringend (Amazon-Reichweite < 21 Tage) = Priorität 3, alles andere
       // zusammen mit der übrigen Zielreichweiten-Produktion = Priorität 4.
+      // Kein bereitsOffenStk-Konzept für FBA (keine CO-Zuordnung möglich).
       for (const x of f.fbaAll) {
         if (x.newProd > 0) {
           const fbmMatch = f.fbmProduction.find(p => p.sku === x.skuBase);
@@ -3059,10 +3088,11 @@ async function buildWochenplanungData(reqDays) {
             familyKey:    f.familyKey,
             rohwareName:  f.rohwareName,
             sku:          x.skuBase,
-            menge:        x.newProd,
+            bereitsOffenStk: 0,
+            offeneMoNummern: [],
+            neuAnzulegenStk: x.newProd,
             fuellrateProStunde: fbmMatch ? (fbmMatch.fuellrateProStunde || 0) : 0,
             zweck:        x.urgent ? 'FBA-Nachschub dringend' : 'FBA-Nachschub',
-            herkunft:     'neu',
           });
         }
       }
@@ -3072,19 +3102,21 @@ async function buildWochenplanungData(reqDays) {
     // fassen (nicht zwei MOs für dieselbe Größe anlegen) — sonst entstehen
     // zwei Backlog-Zeilen mit identischer Maßnahmen-ID (gleiche SKU), wie in
     // der Rückmeldung aufgefallen. Priorität = die höchste (kleinste Zahl)
-    // unter den zusammengefassten Gründen; Füllstunden aus der Gesamtmenge
-    // neu berechnet statt addiert (gleiche Füllrate je SKU).
+    // unter den zusammengefassten Gründen; Füllstunden aus neuAnzulegenStk
+    // neu berechnet statt addiert (gleiche Füllrate je SKU) — bereitsOffenStk
+    // braucht keine Füllstunden, die MO läuft ja schon.
     const mergedBySku = new Map();
     for (const b of produktionsbacklog) {
       const key = b.familyKey + '|' + b.sku;
       if (!mergedBySku.has(key)) {
-        mergedBySku.set(key, { ...b, zweckSet: new Set([b.zweck]), herkunftSet: new Set([b.herkunft]) });
+        mergedBySku.set(key, { ...b, zweckSet: new Set([b.zweck]), moNrSet: new Set(b.offeneMoNummern) });
       } else {
         const m = mergedBySku.get(key);
-        m.menge += b.menge;
+        m.bereitsOffenStk += b.bereitsOffenStk;
+        m.neuAnzulegenStk += b.neuAnzulegenStk;
         m.prioritaet = Math.min(m.prioritaet, b.prioritaet);
         m.zweckSet.add(b.zweck);
-        m.herkunftSet.add(b.herkunft);
+        b.offeneMoNummern.forEach(nr => m.moNrSet.add(nr));
         if (!m.fuellrateProStunde && b.fuellrateProStunde) m.fuellrateProStunde = b.fuellrateProStunde;
       }
     }
@@ -3093,10 +3125,12 @@ async function buildWochenplanungData(reqDays) {
       familyKey:    m.familyKey,
       rohwareName:  m.rohwareName,
       sku:          m.sku,
-      menge:        m.menge,
-      fuellstunden: m.fuellrateProStunde > 0 ? +(m.menge / m.fuellrateProStunde).toFixed(2) : null,
+      bereitsOffenStk: m.bereitsOffenStk,
+      offeneMoNummern: [...m.moNrSet],
+      neuAnzulegenStk: m.neuAnzulegenStk,
+      menge:        m.bereitsOffenStk + m.neuAnzulegenStk,
+      fuellstunden: m.fuellrateProStunde > 0 ? +(m.neuAnzulegenStk / m.fuellrateProStunde).toFixed(2) : null,
       zweck:        [...m.zweckSet].join(' + '),
-      herkunft:     [...m.herkunftSet].join(' + '),
     }));
     produktionsbacklogMerged.sort((a, b) => (a.prioritaet - b.prioritaet) || a.familyKey.localeCompare(b.familyKey));
 
@@ -3231,13 +3265,15 @@ app.get('/api/export/wochenplanung', async (req, res) => {
     // ── Tab: Produktionsbacklog (priorisiert, kein Dienstag/Donnerstag-Modell) ──
     const prioLabel = p => ({ 1: '1 – Kundenauftrag', 2: '2 – Schnelldreher kritisch', 3: '3 – FBA dringend', 4: '4 – Zielreichweite' })[p] || p;
     const backlogRows = data.produktionsbacklog.map(b => [
-      prioLabel(b.prioritaet), b.familyKey, b.rohwareName, b.sku, b.menge,
-      b.fuellstunden ?? '', b.zweck, b.herkunft,
+      prioLabel(b.prioritaet), b.familyKey, b.rohwareName, b.sku,
+      b.neuAnzulegenStk, b.bereitsOffenStk, b.offeneMoNummern.join(', '),
+      b.fuellstunden ?? '', b.zweck,
     ]);
     addSheet('Produktionsbacklog', [
-      'Priorität', 'Familie', 'Rohware', 'SKU', 'Menge (Stk.)',
-      'Füllstunden (Orientierung)', 'Zweck', 'Herkunft',
-    ], backlogRows, [24, 16, 30, 16, 14, 24, 20, 14]);
+      'Priorität', 'Familie', 'Rohware', 'SKU',
+      'Neu anzulegen (Stk.)', 'Bereits offen (Stk., NICHT neu anlegen)', 'Offene MO-Nummern',
+      'Füllstunden (Orientierung)', 'Zweck',
+    ], backlogRows, [24, 16, 30, 16, 18, 28, 24, 24, 20]);
 
     // ── Info-Tab ──
     addSheet('Info', ['Wochenplanung-Export', `Stand: ${dateStr}`], [
@@ -3340,7 +3376,7 @@ app.get('/api/export/cowork-plan', async (req, res) => {
     res.json({
       planId,
       weekOf,
-      hinweis: 'Vorschlag zur Freigabe — vor dem Anlegen in MRPeasy David zeigen.',
+      hinweis: 'Vorschlag zur Freigabe — vor dem Anlegen in MRPeasy David zeigen. In produktionsbacklog: offeneMoNummern NIE erneut anlegen, nur neuAnzulegenStk ist tatsächlich neu.',
       produktionsbacklog,
       fbaSendeplan,
       absatzdaten,
