@@ -1073,6 +1073,25 @@ async function downloadWochenplanung() {
   }
 }
 
+// ─── Cowork-Plan Export (JSON, für Claude Cowork) ─────────────────────────────
+async function downloadCoworkPlan() {
+  toast('Cowork-Plan wird erstellt… bitte warten');
+  try {
+    const res = await fetch('/api/export/cowork-plan?days=' + getPeriodDays());
+    if (!res.ok) { toast('Fehler beim Erstellen des Exports', 'err'); return; }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'cowork-plan_' + new Date().toISOString().slice(0,10) + '.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    toast('Cowork-Plan heruntergeladen ✓');
+  } catch (e) {
+    toast('Fehler: ' + e.message, 'err');
+  }
+}
+
 // ─── Excel Download ───────────────────────────────────────────────────────────
 async function downloadExcel() {
   toast('Excel wird erstellt… bitte warten', 'ok');
@@ -2023,7 +2042,8 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
       <span>Artikel: <strong>${fmtDate(d.updatedAt.articles)}</strong></span>
       <span>Lager: <strong>${fmtDate(d.updatedAt.main)}</strong></span>
       <span>FBA: <strong>${fmtDate(d.updatedAt.fba)}</strong></span>
-      <button class="btn-ghost btn-sm" onclick="downloadWochenplanung()" style="margin-left:auto">⬇ Export für Departments</button>
+      <button class="btn-ghost btn-sm" onclick="downloadWochenplanung()" style="margin-left:auto">⬇ Excel (Kontrolle)</button>
+      <button class="btn-ghost btn-sm" onclick="downloadCoworkPlan()">⬇ Cowork-Plan (JSON)</button>
       <button class="btn-ghost btn-sm" onclick="loadWochenplanung()">↻ Aktualisieren</button>
     </div>`;
 
