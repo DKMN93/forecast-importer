@@ -1783,35 +1783,52 @@ app.get('/api/purchase-orders', (req, res) => res.json(loadPurchaseOrders()));
 // doppelt vorschlägt (rawNeed wird um offeneMoQty reduziert); 2) der Rohware-
 // Ertrag offener Demontage-MOs zählt wie eine offene Bestellung im Pool;
 // 3) MOs mit Kundenauftrags-Bezug bekommen Priorität 1 im Produktionsbacklog.
-// Spaltennamen sind nicht an einem echten Export verifiziert — Pflichtspalten
-// fehlen → klarer Fehler statt stiller Fehlannahme.
+// Spalte heißt "Kundenaufträge" (Plural) — an einem echten Export verifiziert
+// (27.11.2026). Dieser Export hat außerdem Felder mit eingebetteten Zeilen-
+// umbrüchen (z.B. "Zugewiesen an") — ein einfacher Zeilen-Split hätte über
+// 60 % der Datensätze zerrissen (getestet). Deshalb zeichenweiser Parser statt
+// Zeilen-Split, identisch zur bereits bewährten I.parse-Logik aus den
+// MRPeasy-Browser-Skripten.
+function parseCsvRobust(text) {
+  const rows = [];
+  let row = [], f = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; }
+      else f += c;
+    } else if (c === '"') q = true;
+    else if (c === ';') { row.push(f); f = ''; }
+    else if (c === '\n') { row.push(f); rows.push(row); row = []; f = ''; }
+    else if (c !== '\r') f += c;
+  }
+  if (f || row.length) { row.push(f); rows.push(row); }
+  return rows.filter(r => r.length > 1 || r[0] !== '');
+}
+
 app.post('/api/upload-production-orders', upload.single('file'), (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'Keine Datei' });
     const text = req.file.buffer.toString('utf8').replace(/^﻿/, '');
-    const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
-    if (!lines.length) return res.status(400).json({ error: 'Leere Datei' });
+    const rows = parseCsvRobust(text);
+    if (!rows.length) return res.status(400).json({ error: 'Leere Datei' });
 
-    const parseRow = l => l.split(';').map(v => v.replace(/^"|"$/g, '').trim());
-    const headers = parseRow(lines[0]);
+    const headers = rows[0];
     const idx = name => headers.indexOf(name);
 
     const iNr       = idx('Nummer');
     const iSku      = idx('Artikelnr.');
     const iMenge    = idx('Menge');
     const iStatus   = idx('Status');
-    // Mögliche Spaltennamen für den Kundenauftrags-Bezug — je nachdem, wie
-    // MRPeasy die Spalte nennt; erster Treffer gewinnt, keiner gefunden ist
-    // kein Fehler (nur Priorität-1-Erkennung entfällt dann).
-    const iCo = ['Kundenauftrag', 'Auftrag', 'Verkaufsauftrag', 'CO'].map(idx).find(i => i >= 0) ?? -1;
+    const iCo       = idx('Kundenaufträge');
 
     if (iSku === -1 || iMenge === -1) return res.status(400).json({ error: 'Unbekanntes Format – Artikelnr. oder Menge nicht gefunden' });
 
     const pf = v => parseFloat((v || '0').replace(',', '.')) || 0;
     const open = {}; // Artikelnr. → { qty, orders: [{moNr, menge, status, co}] }
 
-    for (let i = 1; i < lines.length; i++) {
-      const cols   = parseRow(lines[i]);
+    for (let i = 1; i < rows.length; i++) {
+      const cols   = rows[i];
       const status = iStatus >= 0 ? cols[iStatus] : '';
       if (status === 'Fertig') continue; // nur offene MOs zählen
 
