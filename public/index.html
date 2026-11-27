@@ -2287,9 +2287,9 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
         <div class="k-sub">Stk. für Amazon</div>
       </div>
       <div class="kpi ${zuProduzierenFbmF > 0 ? 'warn' : 'success'}">
-        <div class="k-label">Produzieren FBM</div>
+        <div class="k-label">Produzieren FBM (theoretisch)</div>
         <div class="k-val">${fmt(zuProduzierenFbmF)}</div>
-        <div class="k-sub">Stk. für MAIN Lager</div>
+        <div class="k-sub">Stk. für MAIN Lager — siehe Produktionsbacklog für den Arbeitsauftrag</div>
       </div>
       <div class="kpi ${s.nochKaufenSaecke > 0 ? 'danger' : s.zuEinkaufenSaecke > 0 ? 'warn' : 'success'}">
         <div class="k-label">Noch zu kaufen</div>

@@ -3025,7 +3025,7 @@ async function buildWochenplanungData(reqDays) {
           rohwareName:  f.rohwareName,
           sku:          p.sku,
           menge:        hatNeuenBedarf ? p.prodNeed : p.moOpenQtyCo,
-          fuellstunden: p.fuellstunden,
+          fuellrateProStunde: p.fuellrateProStunde || 0,
           zweck:        p.hatKundenauftrag ? 'Kundenauftrag' : 'Zielreichweite',
           herkunft:     hatNeuenBedarf ? 'neu' : 'offene MO',
         });
@@ -3036,20 +3036,52 @@ async function buildWochenplanungData(reqDays) {
       // zusammen mit der übrigen Zielreichweiten-Produktion = Priorität 4.
       for (const x of f.fbaAll) {
         if (x.newProd > 0) {
+          const fbmMatch = f.fbmProduction.find(p => p.sku === x.skuBase);
           produktionsbacklog.push({
             prioritaet:   x.urgent ? 3 : 4,
             familyKey:    f.familyKey,
             rohwareName:  f.rohwareName,
             sku:          x.skuBase,
             menge:        x.newProd,
-            fuellstunden: null,
+            fuellrateProStunde: fbmMatch ? (fbmMatch.fuellrateProStunde || 0) : 0,
             zweck:        x.urgent ? 'FBA-Nachschub dringend' : 'FBA-Nachschub',
             herkunft:     'neu',
           });
         }
       }
     }
-    produktionsbacklog.sort((a, b) => (a.prioritaet - b.prioritaet) || a.familyKey.localeCompare(b.familyKey));
+
+    // Lokaler und FBA-Bedarf derselben SKU zu EINEM Arbeitsauftrag zusammen-
+    // fassen (nicht zwei MOs für dieselbe Größe anlegen) — sonst entstehen
+    // zwei Backlog-Zeilen mit identischer Maßnahmen-ID (gleiche SKU), wie in
+    // der Rückmeldung aufgefallen. Priorität = die höchste (kleinste Zahl)
+    // unter den zusammengefassten Gründen; Füllstunden aus der Gesamtmenge
+    // neu berechnet statt addiert (gleiche Füllrate je SKU).
+    const mergedBySku = new Map();
+    for (const b of produktionsbacklog) {
+      const key = b.familyKey + '|' + b.sku;
+      if (!mergedBySku.has(key)) {
+        mergedBySku.set(key, { ...b, zweckSet: new Set([b.zweck]), herkunftSet: new Set([b.herkunft]) });
+      } else {
+        const m = mergedBySku.get(key);
+        m.menge += b.menge;
+        m.prioritaet = Math.min(m.prioritaet, b.prioritaet);
+        m.zweckSet.add(b.zweck);
+        m.herkunftSet.add(b.herkunft);
+        if (!m.fuellrateProStunde && b.fuellrateProStunde) m.fuellrateProStunde = b.fuellrateProStunde;
+      }
+    }
+    const produktionsbacklogMerged = [...mergedBySku.values()].map(m => ({
+      prioritaet:   m.prioritaet,
+      familyKey:    m.familyKey,
+      rohwareName:  m.rohwareName,
+      sku:          m.sku,
+      menge:        m.menge,
+      fuellstunden: m.fuellrateProStunde > 0 ? +(m.menge / m.fuellrateProStunde).toFixed(2) : null,
+      zweck:        [...m.zweckSet].join(' + '),
+      herkunft:     [...m.herkunftSet].join(' + '),
+    }));
+    produktionsbacklogMerged.sort((a, b) => (a.prioritaet - b.prioritaet) || a.familyKey.localeCompare(b.familyKey));
 
     // Summary
     const summary = {
@@ -3080,7 +3112,7 @@ async function buildWochenplanungData(reqDays) {
         fba:      fbaData.updatedAt || null,
       },
       families,
-      produktionsbacklog,
+      produktionsbacklog: produktionsbacklogMerged,
       summary,
     };
 }
@@ -3153,8 +3185,8 @@ app.get('/api/export/wochenplanung', async (req, res) => {
         (p.tier === 'schnelldreher' || p.hatKundenauftrag) ? 'Ja' : 'Nein',
         p.lotSize, p.reichweiteWochen ?? '',
         dringend(p.reichweiteWochen !== null && p.reichweiteWochen < data.period.targetWeeks * 0.5)]));
-    addSheet('Produzieren FBM', [
-      'SKU', 'Produkt', 'Abfüllklasse', 'Produzieren (Stk.)', 'Tempo-Klasse', 'Backlog?',
+    addSheet('Theoretischer Bedarf FBM', [
+      'SKU', 'Produkt', 'Abfüllklasse', 'Theoretischer Bedarf (Stk.) — KEIN Arbeitsauftrag', 'Tempo-Klasse', 'Im Produktionsbacklog?',
       'Los-Größe', 'Reichweite (Wochen)', 'Dringlichkeit',
     ], produzierenFbmRows, [16, 36, 12, 18, 14, 10, 12, 16, 14]);
 
@@ -3235,12 +3267,16 @@ app.get('/api/export/cowork-plan', async (req, res) => {
 
     // FBA-Sendeplan (Versand aus vorhandenem MAIN-Bestand) — fehlte bisher
     // komplett im Cowork-Export. Eigene Liste, weil es keine Produktion ist,
-    // sondern reiner Versand bereits vorhandener Fertigware.
+    // sondern Versand. Zwei Mengen klar getrennt: sofortStk (heute aus MAIN-
+    // Bestand versandfertig) und nachProduktionStk (erst versandfertig, wenn
+    // die zugehörige Backlog-Position — Zweck "FBA-Nachschub" — produziert
+    // wurde; dieselbe Menge wie dort, hier als spätere Versandmenge markiert).
     const fbaSendeplan = data.families.flatMap(f => f.fbaAll
-      .filter(x => x.sendNow > 0)
+      .filter(x => x.sendNow > 0 || x.newProd > 0)
       .map(x => ({
         id: `${planId}-FBA-SEND-${x.skuBase}`,
-        sku: x.skuBase, familie: f.familyKey, stk: x.sendNow, dringend: x.urgent,
+        sku: x.skuBase, familie: f.familyKey,
+        sofortStk: x.sendNow, nachProduktionStk: x.newProd, dringend: x.urgent,
       })));
 
     const demontage = data.families
