@@ -35,6 +35,7 @@ body { background: var(--bg); color: var(--text); font-family: 'Open Sans', sans
 .nav-item:hover { color: #fff; background: rgba(255,255,255,0.08); }
 .nav-item.active { color: #fff; border-left-color: var(--accent2); background: rgba(255,255,255,0.1); font-weight: 600; }
 .nav-item .icon { font-size: 1rem; width: 20px; text-align: center; }
+.nav-secondary { margin-top: 16px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08); }
 .sidebar-bottom { padding: 16px 24px; border-top: 1px solid rgba(255,255,255,0.1); }
 .status-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: rgba(255,255,255,0.3); margin-right: 6px; }
 .status-dot.ok { background: var(--accent2); }
@@ -56,6 +57,14 @@ body { background: var(--bg); color: var(--text); font-family: 'Open Sans', sans
 /* ── View ── */
 .view { display: none; }
 .view.active { display: block; }
+.explorer-tabs { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 20px; border-bottom: 1px solid var(--border); }
+.explorer-tab { padding: 10px 16px; font-size: 0.82rem; font-weight: 600; color: var(--muted); cursor: pointer; border-bottom: 2px solid transparent; }
+.explorer-tab:hover { color: var(--text); }
+.explorer-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
+.explorer-panel { display: none; }
+.explorer-panel.active { display: block; }
+.banner-outdated { background: rgba(217,119,6,0.08); border: 1px solid rgba(217,119,6,0.3); color: var(--warn); border-radius: var(--radius); padding: 10px 16px; font-size: 0.82rem; margin-bottom: 16px; }
+.banner-outdated a { color: var(--accent); font-weight: 600; }
 
 /* ── Cards ── */
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 16px; margin-bottom: 28px; }
@@ -356,38 +365,24 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
     <p>Forecast & Planning</p>
   </div>
   <div class="nav">
-    <div class="nav-item" onclick="showView('dashboard')">
-      <span class="icon">📊</span> Dashboard
+    <div class="nav-item" data-view="dashboard" onclick="showView('dashboard')">
+      <span class="icon">📊</span> Übersicht
     </div>
-    <div class="nav-item" onclick="showView('sync')">
-      <span class="icon">🔄</span> Sync
+    <div class="nav-item active" data-view="wochen" onclick="showView('wochen')">
+      <span class="icon">📋</span> Wochenplan
     </div>
-    <div class="nav-item active" onclick="showView('wochen')">
-      <span class="icon">📋</span> Wochenplanung
+    <div class="nav-item" data-view="explorer" onclick="showView('explorer')">
+      <span class="icon">🗂️</span> Artikel &amp; Bestände
     </div>
-    <div class="nav-item" onclick="showView('skumain')">
-      <span class="icon">🗂️</span> Alle SKUs
+    <div class="nav-item" data-view="sync" onclick="showView('sync')">
+      <span class="icon">🔄</span> Datenimport
     </div>
-    <div class="nav-item" onclick="showView('planung')">
-      <span class="icon">📦</span> Planung
-    </div>
-    <div class="nav-item" onclick="showView('artikel')">
-      <span class="icon">🔍</span> Artikel
-    </div>
-
-    <div class="nav-item" onclick="showView('lager')">
-      <span class="icon">🏭</span> Lagerübersicht
-    </div>
-    <div class="nav-item" onclick="showView('fba')">
-      <span class="icon">🚀</span> FBA Planung
-    </div>
-    <div class="nav-item" onclick="showView('aktiv')">
-      <span class="icon">📋</span> Aktive Artikel
-    </div>
-    <div class="nav-item" onclick="showView('inventur')">
+  </div>
+  <div class="nav nav-secondary">
+    <div class="nav-item" data-view="inventur" onclick="showView('inventur')">
       <span class="icon">🧾</span> Inventur
     </div>
-    <div class="nav-item" onclick="showView('settings')">
+    <div class="nav-item" data-view="settings" onclick="showView('settings')">
       <span class="icon">⚙️</span> Einstellungen
     </div>
   </div>
@@ -494,41 +489,6 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
       </div>
     </div>
 
-    <!-- ─── ALLE SKUS VIEW ─── -->
-    <div class="view" id="view-skumain">
-      <div id="skuMainContent">
-        <div class="loading-overlay"><div class="spinner"></div>Lade SKU-Übersicht…</div>
-      </div>
-    </div>
-
-    <!-- ─── PLANUNG VIEW ─── -->
-    <div class="view" id="view-planung">
-      <div id="planungContent">
-        <div class="loading-overlay"><div class="spinner"></div>Lade Planungsdaten…</div>
-      </div>
-    </div>
-
-    <!-- ─── ARTIKEL VIEW ─── -->
-    <div class="view" id="view-artikel">
-      <div id="artikelContent">
-        <div class="loading-overlay"><div class="spinner"></div>Lade Artikeldaten…</div>
-      </div>
-    </div>
-
-    <!-- ─── LAGERÜBERSICHT VIEW ─── -->
-    <div class="view" id="view-lager">
-      <div id="lagerContent">
-        <div class="loading-overlay"><div class="spinner"></div>Lade Lagerübersicht…</div>
-      </div>
-    </div>
-
-    <!-- ─── FBA PLANUNG VIEW ─── -->
-    <div class="view" id="view-fba">
-      <div id="fbaContent">
-        <div class="loading-overlay"><div class="spinner"></div>Lade FBA Planungsdaten…</div>
-      </div>
-    </div>
-
     <!-- ─── WOCHENPLANUNG VIEW ─── -->
     <div class="view" id="view-wochen">
       <div id="wochenContent">
@@ -536,10 +496,51 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
       </div>
     </div>
 
-    <!-- ─── AKTIVE ARTIKEL VIEW ─── -->
-    <div class="view" id="view-aktiv">
-      <div id="aktivContent">
-        <div class="loading-overlay"><div class="spinner"></div>Lade Aktive Artikel…</div>
+    <!-- ─── ARTIKEL & BESTÄNDE (zusammengeführt: Alle SKUs, Planung, Artikel, Lagerübersicht, FBA Planung, Aktive Artikel) ─── -->
+    <div class="view" id="view-explorer">
+      <div class="explorer-tabs">
+        <div class="explorer-tab active" data-tab="skumain" onclick="showExplorerTab('skumain')">Alle SKUs</div>
+        <div class="explorer-tab" data-tab="planung" onclick="showExplorerTab('planung')">Planung</div>
+        <div class="explorer-tab" data-tab="artikel" onclick="showExplorerTab('artikel')">Artikel</div>
+        <div class="explorer-tab" data-tab="lager" onclick="showExplorerTab('lager')">Lagerübersicht</div>
+        <div class="explorer-tab" data-tab="fba" onclick="showExplorerTab('fba')">FBA Planung</div>
+        <div class="explorer-tab" data-tab="aktiv" onclick="showExplorerTab('aktiv')">Aktive Artikel</div>
+      </div>
+
+      <div class="explorer-panel active" id="view-skumain">
+        <div id="skuMainContent">
+          <div class="loading-overlay"><div class="spinner"></div>Lade SKU-Übersicht…</div>
+        </div>
+      </div>
+
+      <div class="explorer-panel" id="view-planung">
+        <div id="planungContent">
+          <div class="loading-overlay"><div class="spinner"></div>Lade Planungsdaten…</div>
+        </div>
+      </div>
+
+      <div class="explorer-panel" id="view-artikel">
+        <div id="artikelContent">
+          <div class="loading-overlay"><div class="spinner"></div>Lade Artikeldaten…</div>
+        </div>
+      </div>
+
+      <div class="explorer-panel" id="view-lager">
+        <div id="lagerContent">
+          <div class="loading-overlay"><div class="spinner"></div>Lade Lagerübersicht…</div>
+        </div>
+      </div>
+
+      <div class="explorer-panel" id="view-fba">
+        <div id="fbaContent">
+          <div class="loading-overlay"><div class="spinner"></div>Lade FBA Planungsdaten…</div>
+        </div>
+      </div>
+
+      <div class="explorer-panel" id="view-aktiv">
+        <div id="aktivContent">
+          <div class="loading-overlay"><div class="spinner"></div>Lade Aktive Artikel…</div>
+        </div>
       </div>
     </div>
 
@@ -724,9 +725,9 @@ async function api(path, opts = {}) {
 
 // ─── Nav ──────────────────────────────────────────────────────────────────────
 const viewTitles = {
-  setup: 'Einrichtung', dashboard: 'Dashboard',
-  sync: 'Sync',
-  wochen: 'Wochenplanung',
+  setup: 'Einrichtung', dashboard: 'Übersicht',
+  sync: 'Datenimport',
+  wochen: 'Wochenplan',
   skumain: 'Alle SKUs',
   planung: 'Planung', artikel: 'Artikel & Mindestbestände',
   lager: 'Lagerübersicht', fba: 'FBA Wochenplanung', aktiv: 'Aktive Artikel',
@@ -743,34 +744,57 @@ function closeSidebar() {
   document.getElementById('sidebarOverlay').classList.remove('show');
 }
 
+// "Artikel & Bestände" fasst 6 historisch separate Views als Tabs zusammen (UI-Refactoring Phase 1).
+// Fachliche Berechnungen in den jeweiligen render*()/load*()-Funktionen bleiben dabei unverändert.
+const EXPLORER_VIEWS = ['skumain', 'planung', 'artikel', 'lager', 'fba', 'aktiv'];
+let currentExplorerTab = 'skumain';
+
 function showView(name) {
+  if (name === 'explorer') name = currentExplorerTab; // Hauptnav-Klick -> letzten Subtab zeigen
+
   document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
-  document.getElementById('view-' + name).classList.add('active');
-  document.querySelectorAll('.nav-item').forEach(n => {
-    if (n.textContent.toLowerCase().includes(viewTitles[name]?.toLowerCase().split(' ')[0] || name))
-      n.classList.add('active');
-  });
+
+  const isExplorer = EXPLORER_VIEWS.includes(name);
+  document.getElementById(isExplorer ? 'view-explorer' : 'view-' + name).classList.add('active');
+
+  const navKey = isExplorer ? 'explorer' : name;
+  document.querySelectorAll('.nav-item[data-view="' + navKey + '"]').forEach(n => n.classList.add('active'));
+
   document.getElementById('viewTitle').textContent = viewTitles[name] || name;
   currentView = name;
   closeSidebar(); // Navigation auf Mobile schließt das Off-Canvas-Menü automatisch
 
   // Promise zurückgeben, damit z.B. der Tag-Klick in "Alle SKUs" abwarten kann,
   // bis die Wochenplanung-Tabs im DOM stehen, bevor er den Tab umschaltet.
+  if (isExplorer) return showExplorerTab(name);
+
   let loadPromise;
   if (name === 'dashboard' && !dashData) loadPromise = loadDashboard();
   if (name === 'sync')       loadPromise = loadSyncStatus();
   if (name === 'wochen')     loadPromise = loadWochenplanung();
-  if (name === 'skumain')    loadPromise = loadSkuMain();
-  if (name === 'planung')    loadPromise = loadPlanung();
-  if (name === 'artikel')    loadPromise = loadArtikel();
-  if (name === 'lager')      loadPromise = loadLagerbestand();
-  if (name === 'fba')        loadPromise = loadFbaPlanung();
-  if (name === 'aktiv')      loadPromise = loadAktiveArtikel();
   if (name === 'log')        loadPromise = loadLog();
   if (name === 'settings')   loadPromise = loadSettings();
   if (name === 'inventur')   loadPromise = loadInventur();
   return loadPromise || Promise.resolve();
+}
+
+function showExplorerTab(name) {
+  currentExplorerTab = name;
+  currentView = name;
+  document.querySelectorAll('.explorer-panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.explorer-tab').forEach(t => t.classList.remove('active'));
+  document.getElementById('view-' + name).classList.add('active');
+  document.querySelector('.explorer-tab[data-tab="' + name + '"]')?.classList.add('active');
+  document.getElementById('viewTitle').textContent = viewTitles[name] || name;
+
+  if (name === 'skumain') return loadSkuMain();
+  if (name === 'planung') return loadPlanung();
+  if (name === 'artikel') return loadArtikel();
+  if (name === 'lager')   return loadLagerbestand();
+  if (name === 'fba')     return loadFbaPlanung();
+  if (name === 'aktiv')   return loadAktiveArtikel();
+  return Promise.resolve();
 }
 
 // ─── Init ─────────────────────────────────────────────────────────────────────
@@ -1199,16 +1223,6 @@ function renderDashboard(d) {
         <div class="k-val">${s.uniqueSkus}</div>
         <div class="k-sub">mit Verkäufen</div>
       </div>
-      <div class="kpi ${s.stockAlerts > 0 ? 'danger' : 'success'}">
-        <div class="k-label">Unter Mindestbestand</div>
-        <div class="k-val">${s.stockAlerts}</div>
-        <div class="k-sub">Artikel mit Deficit</div>
-      </div>
-      <div class="kpi ${s.rwAlerts > 0 ? 'warn' : 'success'}">
-        <div class="k-label">Reichweite-Alerts</div>
-        <div class="k-val">${s.rwAlerts}</div>
-        <div class="k-sub">unter Ziel-Reichweite</div>
-      </div>
       <div class="kpi">
         <div class="k-label">Langsamdreher</div>
         <div class="k-val">${s.deadStockCount}</div>
@@ -1217,13 +1231,10 @@ function renderDashboard(d) {
     </div>
 
     <div style="display:flex;gap:10px;margin-bottom:20px;flex-wrap:wrap">
-      <button class="btn-primary" onclick="downloadExcel()">Excel herunterladen</button>
+      <button class="btn-primary" onclick="showView('wochen')">→ Wochenplan öffnen</button>
+      <button class="btn-ghost" onclick="downloadExcel()">Excel herunterladen</button>
       <button class="btn-ghost" onclick="downloadCsv()">MRPeasy Import CSV</button>
-      <button class="btn-ghost" onclick="showView('planung')">→ Planung</button>
-      <button class="btn-ghost" onclick="showView('artikel')">→ Artikel</button>
     </div>
-
-    ${renderProduktionsklassen(d.produktionsklassen)}
 
     <div class="charts-row">
       <div class="chart-box">
@@ -1236,10 +1247,7 @@ function renderDashboard(d) {
       </div>
     </div>
 
-    <div class="two-col">
-      ${renderStockAlerts(d.stockAlerts)}
-      ${renderTopSkusTable(d.topByKg)}
-    </div>
+    ${renderTopSkusTable(d.topByKg)}
 
     ${d.deadStock.length ? renderDeadStock(d.deadStock, d.summary.deadStockTarget) : ''}
   `;
@@ -1456,6 +1464,8 @@ function renderPlanung(d) {
     return 'success';
   };
 
+  const outdatedBanner = `<div class="banner-outdated">ℹ️ Diese Ansicht nutzt eine ältere, eigenständige Berechnung (u. a. Einkaufsmengen ohne die neue B2B-Bereinigung) und wird in einem späteren Schritt durch dieselbe Quelle wie der Wochenplan ersetzt. Verbindlich für Produktion und Einkauf ist der <a href="#" onclick="showView('wochen');return false">Wochenplan</a>.</div>`;
+
   const importBar = `
     <div class="planung-import-bar">
       <span>Letzte Imports:</span>
@@ -1475,7 +1485,7 @@ function renderPlanung(d) {
     </div>`;
 
   if (!d.blocks.length) {
-    document.getElementById('planungContent').innerHTML = importBar + summaryCards +
+    document.getElementById('planungContent').innerHTML = outdatedBanner + importBar + summaryCards +
       '<div class="table-box"><div style="padding:40px;text-align:center;color:var(--muted)">Keine Daten — bitte Stücklisten (parts CSV) und Artikel (articles CSV) hochladen.</div></div>';
     return;
   }
@@ -1622,7 +1632,7 @@ function renderPlanung(d) {
       </div>`;
   }).join('');
 
-  document.getElementById('planungContent').innerHTML = importBar + summaryCards + blocksHtml;
+  document.getElementById('planungContent').innerHTML = outdatedBanner + importBar + summaryCards + blocksHtml;
 }
 
 // ─── Artikel-Übersicht ────────────────────────────────────────────────────────
