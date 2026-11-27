@@ -3050,7 +3050,7 @@ app.get('/api/export/wochenplanung', async (req, res) => {
     // Woche gebraucht wird) steht im Tab "Demontage" oben.
     const ueberbestandRows = data.families.flatMap(f =>
       (f.einkauf.fertigwareUeberbestand || []).map(d => [d.sku, f.familyKey, d.stk, d.kg]));
-    addSheet('Fertigware-Überbestand (potenziell)', [
+    addSheet('FW-Überbestand (potenziell)', [
       'SKU', 'Familie', 'Potenziell demontierbar (Stk.)', 'KG',
     ], ueberbestandRows, [20, 16, 30, 12]);
 
