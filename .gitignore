@@ -19,6 +19,7 @@ stock-lots.json
 production-orders.json
 stock-history.json
 excluded-orders.json
+b2b-freigabe.json
 
 # OS
 .DS_Store

@@ -647,6 +647,19 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
         </div>
 
         <div class="table-box" style="padding:24px; margin-top:20px">
+          <h3 style="margin-bottom:16px">B2B-Freigabe (wiederkehrender Großhandel)</h3>
+          <p class="form-hint" style="margin-bottom:12px">
+            -9-Sack-Direktverkauf (B2B/Großhandel) löst standardmäßig KEINEN prognostizierten Sicherheitsbestand und keine vorsorgliche Demontage/Einkauf aus. Rohstoff-Artikelnummer hier eintragen, wenn dafür nachweislich wiederkehrender B2B-Bedarf besteht und er wie reguläre Nachfrage in den Forecast einfließen soll.
+          </p>
+          <div style="display:flex; gap:10px; margin-bottom:12px; flex-wrap:wrap">
+            <input type="text" id="b2b_rohware_nr" placeholder="z.B. A00099" style="flex:0 0 160px" />
+            <input type="text" id="b2b_note" placeholder="Notiz (optional, z.B. Kundenname)" style="flex:1 1 300px" />
+            <button class="btn-primary" onclick="addB2bFreigabe()">Freigeben</button>
+          </div>
+          <div id="b2bFreigabeList" class="table-wrap"></div>
+        </div>
+
+        <div class="table-box" style="padding:24px; margin-top:20px">
           <h3 style="margin-bottom:16px">Exporte</h3>
           <div style="display:flex; flex-direction:column; gap:10px">
             <button class="btn-ghost" onclick="downloadExcel()" style="text-align:left">Excel herunterladen (Übersicht)</button>
@@ -1803,6 +1816,7 @@ async function loadSettings() {
     document.getElementById('cfg_adhoc_max_velocity').value = cfg.adHocMaxVelocity ?? 5;
   } catch (e) {}
   loadExcludedOrdersList();
+  loadB2bFreigabeList();
 }
 
 // ─── Ausgeschlossene Bestellungen (B2B-Ausreißer) ─────────────────────────────
@@ -1851,6 +1865,55 @@ async function removeExcludedOrder(encodedName) {
     dashData = null;
     toast('Wieder aufgenommen ✓');
     loadExcludedOrdersList();
+  } catch (e) {
+    toast('Fehler: ' + e.message, 'err');
+  }
+}
+
+// ─── B2B-Freigabe (wiederkehrender Großhandel) ───────────────────────────────
+async function loadB2bFreigabeList() {
+  const el = document.getElementById('b2bFreigabeList');
+  if (!el) return;
+  try {
+    const data = await api('/b2b-freigabe');
+    const rows = data.rohwareNrs || [];
+    if (!rows.length) { el.innerHTML = '<div class="wp-empty" style="padding:12px">Keine Rohstoffe freigegeben — B2B-Direktverkauf fließt aktuell für keine Familie in den Forecast ein.</div>'; return; }
+    el.innerHTML = `<table>
+      <thead><tr><th>Rohware-Nr.</th><th>Notiz</th><th>Eingetragen am</th><th></th></tr></thead>
+      <tbody>${rows.map(r => `<tr>
+        <td><strong>${escHtml(r.rohwareNr)}</strong></td>
+        <td style="font-size:0.85rem;color:var(--muted)">${escHtml(r.note || '—')}</td>
+        <td style="font-size:0.8rem;color:var(--muted)">${new Date(r.addedAt).toLocaleDateString('de-DE')}</td>
+        <td><button class="btn-ghost btn-sm" onclick="removeB2bFreigabe('${encodeURIComponent(r.rohwareNr)}')">Entfernen</button></td>
+      </tr>`).join('')}</tbody>
+    </table>`;
+  } catch (e) {
+    el.innerHTML = '<div style="color:var(--danger);padding:12px">Fehler: ' + e.message + '</div>';
+  }
+}
+
+async function addB2bFreigabe() {
+  const rohwareNr = document.getElementById('b2b_rohware_nr').value.trim();
+  const note      = document.getElementById('b2b_note').value.trim();
+  if (!rohwareNr) { toast('Bitte Rohware-Nr. eingeben', 'err'); return; }
+  try {
+    await api('/b2b-freigabe', { method: 'POST', body: JSON.stringify({ rohwareNr, note }) });
+    document.getElementById('b2b_rohware_nr').value = '';
+    document.getElementById('b2b_note').value = '';
+    dashData = null;
+    toast('Freigegeben ✓');
+    loadB2bFreigabeList();
+  } catch (e) {
+    toast('Fehler: ' + e.message, 'err');
+  }
+}
+
+async function removeB2bFreigabe(encodedNr) {
+  try {
+    await api('/b2b-freigabe/' + encodedNr, { method: 'DELETE' });
+    dashData = null;
+    toast('Entfernt ✓');
+    loadB2bFreigabeList();
   } catch (e) {
     toast('Fehler: ' + e.message, 'err');
   }

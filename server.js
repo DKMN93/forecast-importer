@@ -371,6 +371,7 @@ const STOCK_LOTS_FILE     = path.join(DATA_DIR, 'stock-lots.json');
 const MO_FILE             = path.join(DATA_DIR, 'production-orders.json');
 const STOCK_HISTORY_FILE  = path.join(DATA_DIR, 'stock-history.json');
 const EXCLUDED_ORDERS_FILE = path.join(DATA_DIR, 'excluded-orders.json');
+const B2B_FREIGABE_FILE    = path.join(DATA_DIR, 'b2b-freigabe.json');
 
 function loadStock() {
   try { return JSON.parse(fs.readFileSync(STOCK_FILE, 'utf8')); }
@@ -452,6 +453,44 @@ app.delete('/api/excluded-orders/:orderName', (req, res) => {
   data.orders = data.orders.filter(o => o.orderName !== name);
   saveExcludedOrders(data);
   res.json({ ok: true, orders: data.orders });
+});
+
+// ─── B2B-Forecast-Freigabe (wiederkehrender Großhandel/-9-Direktverkauf) ─────
+// Standardmäßig lösen B2B-Direktverkäufe (-9-Sack an Großhandel) KEINEN
+// prognostizierten Sicherheitsbestand und keine vorsorgliche Demontage/
+// Einkauf aus — nur reguläre B2C-Nachfrage, geplante Fertigwarenproduktion
+// und FBA bleiben automatisch forecastrelevant. Ausnahme: Rohstoffe mit
+// nachweislich wiederkehrendem B2B-Bedarf werden hier manuell freigegeben
+// (einfache Positivliste je Rohware-Artikelnr., keine automatische
+// Ausreißererkennung). Konkrete offene Bestellungen zählen davon unabhängig
+// immer (laufen über MRPeasys "Verfügbar"/offene POs, nicht über diese Liste).
+function loadB2bFreigabe() {
+  try { return JSON.parse(fs.readFileSync(B2B_FREIGABE_FILE, 'utf8')); }
+  catch { return { rohwareNrs: [] }; }
+}
+function saveB2bFreigabe(data) {
+  fs.writeFileSync(B2B_FREIGABE_FILE, JSON.stringify(data, null, 2));
+}
+
+app.get('/api/b2b-freigabe', (req, res) => res.json(loadB2bFreigabe()));
+
+app.post('/api/b2b-freigabe', (req, res) => {
+  const { rohwareNr, note } = req.body;
+  if (!rohwareNr || !String(rohwareNr).trim()) return res.status(400).json({ error: 'rohwareNr fehlt' });
+  const data = loadB2bFreigabe();
+  const nr = String(rohwareNr).trim();
+  if (data.rohwareNrs.some(r => r.rohwareNr === nr)) return res.status(400).json({ error: 'Schon freigegeben' });
+  data.rohwareNrs.push({ rohwareNr: nr, note: (note || '').trim(), addedAt: new Date().toISOString() });
+  saveB2bFreigabe(data);
+  res.json({ ok: true, rohwareNrs: data.rohwareNrs });
+});
+
+app.delete('/api/b2b-freigabe/:rohwareNr', (req, res) => {
+  const data = loadB2bFreigabe();
+  const nr = decodeURIComponent(req.params.rohwareNr);
+  data.rohwareNrs = data.rohwareNrs.filter(r => r.rohwareNr !== nr);
+  saveB2bFreigabe(data);
+  res.json({ ok: true, rohwareNrs: data.rohwareNrs });
 });
 function loadStockLots() {
   try { return JSON.parse(fs.readFileSync(STOCK_LOTS_FILE, 'utf8')); }
@@ -2533,6 +2572,10 @@ async function buildWochenplanungData(reqDays) {
     // unberührt; offene Bestellungen dieser Aufträge zählen über MRPeasys
     // "Verfügbar" ohnehin weiter mit (nicht Teil dieses Filters).
     const excludedOrderNames = new Set(loadExcludedOrders().orders.map(o => o.orderName));
+    // B2B-Direktverkauf (-9-Sack an Großhandel) ist nur forecastrelevant, wenn
+    // die Rohware-Nr. hier manuell freigegeben ist (siehe /api/b2b-freigabe) —
+    // sonst löst er keinen prognostizierten Sicherheitsbestand aus.
+    const b2bFreigegebenSet = new Set(loadB2bFreigabe().rohwareNrs.map(r => r.rohwareNr));
     if (excludedOrderNames.size > 0) lineItems = lineItems.filter(i => !excludedOrderNames.has(i.orderName));
 
     // Demand pro Basis-SKU (Shopify-Bundles bereits aufgelöst)
@@ -2592,6 +2635,12 @@ async function buildWochenplanungData(reqDays) {
       const pool9StkEquiv = pool9Stk + fullWeightUnits;
       const rawNeed9      = Math.max(0, targetStk9 - pool9StkEquiv);
       const direct9Kg      = rawNeed9 * sackKg;
+      // B2B-Direktverkauf ist nur forecastrelevant (treibt Demontage/Einkauf),
+      // wenn die Rohware hier manuell als wiederkehrender B2B-Bedarf freige-
+      // geben ist — sonst bleibt direct9Kg nur informativ sichtbar und fließt
+      // NICHT in totalProdKg ein (Default: kein prognostizierter B2B-Puffer).
+      const direct9Freigegeben = b2bFreigegebenSet.has(rohInfo.rohwareNr);
+      const direct9KgEffective = direct9Freigegeben ? direct9Kg : 0;
       // Rest des -9-äquivalenten Bestands, der nicht schon für den eigenen
       // -9-Zielbestand gebunden ist, steht für FBM/FBA-Produktion zur
       // Verfügung — ein ungenutzter voller -9-Sack/Charge kann jederzeit
@@ -2814,7 +2863,7 @@ async function buildWochenplanungData(reqDays) {
       // und Stufe 2 (-9-Säcke) noch fehlt — und davon möglichst wenige
       // verschiedene SKUs anbrechen (größter Überbestand zuerst), statt
       // vorsorglich von allen ein bisschen zu nehmen. Ganze Beutel, kein Rest.
-      const prodKgVorEinkauf      = totalFbmKg + totalFbaKg + direct9Kg;
+      const prodKgVorEinkauf      = totalFbmKg + totalFbaKg + direct9KgEffective;
       const benoetigtNachPoolUnd9 = Math.max(0, prodKgVorEinkauf - poolKgForBuy);
       let restBedarfKg = benoetigtNachPoolUnd9;
       const fertigwareDemontage = [];
@@ -2833,7 +2882,7 @@ async function buildWochenplanungData(reqDays) {
       // der Zeit vor der Umstellung, die noch offen sein können) und die -9-SKU
       // (Einkauf läuft jetzt direkt darauf). Kein Stichtag nötig — sobald keine
       // AXY-POs mehr offen sind, liefert der erste Lookup dauerhaft nichts mehr.
-      const totalProdKg   = totalFbmKg + totalFbaKg + direct9Kg;
+      const totalProdKg   = totalFbmKg + totalFbaKg + direct9KgEffective;
       const poEntryAxy    = poIncoming[rohInfo.rohwareNr] || null;
       const poEntry9      = poIncoming[sack9Sku]          || null;
       const incomingKg    = (poEntryAxy ? poEntryAxy.totalKg : 0) + (poEntry9 ? poEntry9.totalKg : 0);
@@ -2891,6 +2940,10 @@ async function buildWochenplanungData(reqDays) {
           target:     targetStk9,
           rawNeed:    rawNeed9,
           kg:         +direct9Kg.toFixed(1),
+          // Standardmäßig kein prognostizierter B2B-Puffer — nur freigegebene
+          // Rohstoffe (siehe /api/b2b-freigabe) zählen zum Einkauf/Demontage.
+          forecastrelevant: direct9Freigegeben,
+          kgEffektiv: +direct9KgEffective.toFixed(1),
         },
         fbmProduction,
         fba:         fbaResult,
@@ -2899,7 +2952,8 @@ async function buildWochenplanungData(reqDays) {
           totalFbmKg:   +totalFbmKg.toFixed(1),
           totalFbmKgTheoretisch: +totalFbmKgTheoretisch.toFixed(1),
           totalFbaKg:   +totalFbaKg.toFixed(1),
-          direct9Kg:    +direct9Kg.toFixed(1),
+          direct9Kg:    +direct9KgEffective.toFixed(1),
+          direct9KgTheoretisch: +direct9Kg.toFixed(1),
           totalProdKg:  +totalProdKg.toFixed(1),
           poolKg:       +poolKg.toFixed(1),
           poolExpiredKg,
