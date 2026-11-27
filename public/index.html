@@ -634,6 +634,19 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
         </div>
 
         <div class="table-box" style="padding:24px; margin-top:20px">
+          <h3 style="margin-bottom:16px">Ausgeschlossene Bestellungen (B2B-Ausreißer)</h3>
+          <p class="form-hint" style="margin-bottom:12px">
+            Einmalige B2B-Großaufträge verzerren die Verkaufsgeschwindigkeit und damit Zielreichweiten/Einkauf. Hier eintragen, um eine einzelne Shopify-Bestellung (Bestellnummer, z.B. #1234) komplett aus der Forecast-Berechnung herauszunehmen — regulärer Absatz bleibt unberührt. Wiederkehrende B2B-Bedarfe bitte NICHT eintragen, die sollen normal einfließen.
+          </p>
+          <div style="display:flex; gap:10px; margin-bottom:12px; flex-wrap:wrap">
+            <input type="text" id="excl_order_name" placeholder="z.B. #1234" style="flex:0 0 160px" />
+            <input type="text" id="excl_order_reason" placeholder="Grund (optional, z.B. 'einmaliger B2B-Auftrag Taurin')" style="flex:1 1 300px" />
+            <button class="btn-primary" onclick="addExcludedOrder()">Ausschließen</button>
+          </div>
+          <div id="excludedOrdersList" class="table-wrap"></div>
+        </div>
+
+        <div class="table-box" style="padding:24px; margin-top:20px">
           <h3 style="margin-bottom:16px">Exporte</h3>
           <div style="display:flex; flex-direction:column; gap:10px">
             <button class="btn-ghost" onclick="downloadExcel()" style="text-align:left">Excel herunterladen (Übersicht)</button>
@@ -1789,6 +1802,58 @@ async function loadSettings() {
     document.getElementById('cfg_min_velocity').value  = cfg.minVelocityForStock ?? 10;
     document.getElementById('cfg_adhoc_max_velocity').value = cfg.adHocMaxVelocity ?? 5;
   } catch (e) {}
+  loadExcludedOrdersList();
+}
+
+// ─── Ausgeschlossene Bestellungen (B2B-Ausreißer) ─────────────────────────────
+function escHtml(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+async function loadExcludedOrdersList() {
+  const el = document.getElementById('excludedOrdersList');
+  if (!el) return;
+  try {
+    const data = await api('/excluded-orders');
+    const orders = data.orders || [];
+    if (!orders.length) { el.innerHTML = '<div class="wp-empty" style="padding:12px">Keine Bestellungen ausgeschlossen.</div>'; return; }
+    el.innerHTML = `<table>
+      <thead><tr><th>Bestellnummer</th><th>Grund</th><th>Eingetragen am</th><th></th></tr></thead>
+      <tbody>${orders.map(o => `<tr>
+        <td><strong>${escHtml(o.orderName)}</strong></td>
+        <td style="font-size:0.85rem;color:var(--muted)">${escHtml(o.reason || '—')}</td>
+        <td style="font-size:0.8rem;color:var(--muted)">${new Date(o.addedAt).toLocaleDateString('de-DE')}</td>
+        <td><button class="btn-ghost btn-sm" onclick="removeExcludedOrder('${encodeURIComponent(o.orderName)}')">Entfernen</button></td>
+      </tr>`).join('')}</tbody>
+    </table>`;
+  } catch (e) {
+    el.innerHTML = '<div style="color:var(--danger);padding:12px">Fehler: ' + e.message + '</div>';
+  }
+}
+
+async function addExcludedOrder() {
+  const orderName = document.getElementById('excl_order_name').value.trim();
+  const reason    = document.getElementById('excl_order_reason').value.trim();
+  if (!orderName) { toast('Bitte Bestellnummer eingeben', 'err'); return; }
+  try {
+    await api('/excluded-orders', { method: 'POST', body: JSON.stringify({ orderName, reason }) });
+    document.getElementById('excl_order_name').value = '';
+    document.getElementById('excl_order_reason').value = '';
+    dashData = null;
+    toast('Bestellung ausgeschlossen ✓');
+    loadExcludedOrdersList();
+  } catch (e) {
+    toast('Fehler: ' + e.message, 'err');
+  }
+}
+
+async function removeExcludedOrder(encodedName) {
+  try {
+    await api('/excluded-orders/' + encodedName, { method: 'DELETE' });
+    dashData = null;
+    toast('Wieder aufgenommen ✓');
+    loadExcludedOrdersList();
+  } catch (e) {
+    toast('Fehler: ' + e.message, 'err');
+  }
 }
 
 async function saveSettings() {

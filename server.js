@@ -370,6 +370,7 @@ const PO_FILE            = path.join(DATA_DIR, 'purchase-orders.json');
 const STOCK_LOTS_FILE     = path.join(DATA_DIR, 'stock-lots.json');
 const MO_FILE             = path.join(DATA_DIR, 'production-orders.json');
 const STOCK_HISTORY_FILE  = path.join(DATA_DIR, 'stock-history.json');
+const EXCLUDED_ORDERS_FILE = path.join(DATA_DIR, 'excluded-orders.json');
 
 function loadStock() {
   try { return JSON.parse(fs.readFileSync(STOCK_FILE, 'utf8')); }
@@ -414,6 +415,44 @@ function appendStockHistorySnapshot(kind, snapshotMap) {
   hist.days[todayKey][kind] = snapshotMap; // mehrfacher Upload am selben Tag überschreibt
   fs.writeFileSync(STOCK_HISTORY_FILE, JSON.stringify(hist, null, 2));
 }
+
+// ─── Ausgeschlossene Bestellungen (B2B-Ausreißer) ────────────────────────────
+// Einfachste Umsetzung bewusst ohne automatische Ausreißererkennung: David
+// trägt einzelne Shopify-Bestellnummern (orderName, z.B. "#1234") manuell ein,
+// deren Mengen dann aus JEDER Verkaufsgeschwindigkeits-Berechnung in
+// buildWochenplanungData herausgerechnet werden (FBM-Zielbestand UND
+// -9-Direktverkauf) — regulärer B2C-Absatz bleibt unberührt, wiederkehrende
+// B2B-Bedarfe lassen sich einfach NICHT ausschließen (dann fließen sie normal
+// ein). Betrifft nur die Forecast-Berechnung, nicht offene Bestellungen —
+// die zählen laut MRPeasy-Bestand ("Verfügbar") ohnehin weiter mit.
+function loadExcludedOrders() {
+  try { return JSON.parse(fs.readFileSync(EXCLUDED_ORDERS_FILE, 'utf8')); }
+  catch { return { orders: [] }; }
+}
+function saveExcludedOrders(data) {
+  fs.writeFileSync(EXCLUDED_ORDERS_FILE, JSON.stringify(data, null, 2));
+}
+
+app.get('/api/excluded-orders', (req, res) => res.json(loadExcludedOrders()));
+
+app.post('/api/excluded-orders', (req, res) => {
+  const { orderName, reason } = req.body;
+  if (!orderName || !String(orderName).trim()) return res.status(400).json({ error: 'orderName fehlt' });
+  const data = loadExcludedOrders();
+  const name = String(orderName).trim();
+  if (data.orders.some(o => o.orderName === name)) return res.status(400).json({ error: 'Bestellung ist schon ausgeschlossen' });
+  data.orders.push({ orderName: name, reason: (reason || '').trim(), addedAt: new Date().toISOString() });
+  saveExcludedOrders(data);
+  res.json({ ok: true, orders: data.orders });
+});
+
+app.delete('/api/excluded-orders/:orderName', (req, res) => {
+  const data = loadExcludedOrders();
+  const name = decodeURIComponent(req.params.orderName);
+  data.orders = data.orders.filter(o => o.orderName !== name);
+  saveExcludedOrders(data);
+  res.json({ ok: true, orders: data.orders });
+});
 function loadStockLots() {
   try { return JSON.parse(fs.readFileSync(STOCK_LOTS_FILE, 'utf8')); }
   catch { return { lots: {} }; }
@@ -2488,6 +2527,14 @@ async function buildWochenplanungData(reqDays) {
       } catch { /* graceful degradation: kein Shopify → velocity = 0 */ }
     }
 
+    // Einmalige B2B-Ausreißer (manuell eingetragen, siehe /api/excluded-orders)
+    // fließen nicht in die Forecast-Verkaufsgeschwindigkeit ein — weder in den
+    // FBM-Zielbestand noch in den -9-Direktverkauf. Regulärer Absatz bleibt
+    // unberührt; offene Bestellungen dieser Aufträge zählen über MRPeasys
+    // "Verfügbar" ohnehin weiter mit (nicht Teil dieses Filters).
+    const excludedOrderNames = new Set(loadExcludedOrders().orders.map(o => o.orderName));
+    if (excludedOrderNames.size > 0) lineItems = lineItems.filter(i => !excludedOrderNames.has(i.orderName));
+
     // Demand pro Basis-SKU (Shopify-Bundles bereits aufgelöst)
     const shopifyDemand = {};
     for (const item of lineItems) {
@@ -2581,7 +2628,9 @@ async function buildWochenplanungData(reqDays) {
         // NICHT mit (siehe moOpenQtyGeneralOf oben, Begründung dort).
         const moQtyGeneral = moOpenQtyGeneralOf(sku);
         const moQtyCo      = moOpenQtyCoOf(sku);
-        const rawNeed      = Math.max(0, targetStk - current - moQtyGeneral);
+        // Math.ceil: current/moQtyGeneral können bei MRPeasy fractional sein
+        // (Korrekturbuchungen/Teilmengen) — Stückzahlen bleiben ganzzahlig.
+        const rawNeed      = Math.ceil(Math.max(0, targetStk - current - moQtyGeneral));
         const lotSize     = sackKg > 0 && art.weightKg > 0
           ? Math.ceil(sackKg * 1000 / (art.weightKg * 1000))
           : 1;
@@ -2624,7 +2673,16 @@ async function buildWochenplanungData(reqDays) {
         });
       }
 
-      const totalFbmKg = fbmProduction.reduce((s, p) => s + p.prodNeed * p.weightKg, 0);
+      // Nur Schnelldreher (+ CO-gebundene Mittel-/Langsamdreher) treiben diese
+      // Woche echten Einkauf/Demontage — reiner theoretischer Ad-hoc-Bedarf
+      // (Mittel-/Langsamdreher ohne Kundenauftrag) wird nur produziert, WENN
+      // ein konkreter Auftrag kommt, nicht vorsorglich. Ohne diese Trennung
+      // würde z.B. ein winziger theoretischer Bedarf von 2kg einen ganzen
+      // -9-Sack oder eine Fertigware-Demontage auslösen (siehe Rückmeldung).
+      // "Produzieren FBM" (Excel/UI) zeigt weiterhin ALLE Größen informativ.
+      const backlogRelevant = p => p.tier === 'schnelldreher' || p.hatKundenauftrag;
+      const totalFbmKg           = fbmProduction.filter(backlogRelevant).reduce((s, p) => s + p.prodNeed * p.weightKg, 0);
+      const totalFbmKgTheoretisch = fbmProduction.filter(p => !backlogRelevant(p)).reduce((s, p) => s + p.prodNeed * p.weightKg, 0);
 
       // FBA — alle Gebindegrößen (-1 bis -5) berücksichtigen, nicht nur -5
       const fbaResults = [];
@@ -2656,8 +2714,10 @@ async function buildWochenplanungData(reqDays) {
         const enRoute      = Math.max(0, (trData.shipped || 0) - (trData.received || 0));
         const atFba        = (fbaItem.fbaStock || 0) + (fbaItem.fbaReserved || 0);
         const effRec       = Math.max(0, recommendation - atFba - enRoute);
-        const sendNow      = Math.min(sendableNow, effRec);
-        const newProd      = Math.max(0, effRec - sendNow);
+        // Ganzzahlig: sendNow abgerundet (nie mehr versenden als sicher auf
+        // Lager ist), newProd deckt den Rest danach ab (ggf. 1 Stk. mehr).
+        const sendNow      = Math.floor(Math.min(sendableNow, effRec));
+        const newProd      = Math.ceil(Math.max(0, effRec - sendNow));
 
         // Dringend = es muss noch produziert werden UND Amazons eigener Bestand
         // reicht nur noch für < 21 Tage (gleiche Schwelle wie die Lagerampel
@@ -2837,6 +2897,7 @@ async function buildWochenplanungData(reqDays) {
         fbaAll:      fbaResults,
         einkauf: {
           totalFbmKg:   +totalFbmKg.toFixed(1),
+          totalFbmKgTheoretisch: +totalFbmKgTheoretisch.toFixed(1),
           totalFbaKg:   +totalFbaKg.toFixed(1),
           direct9Kg:    +direct9Kg.toFixed(1),
           totalProdKg:  +totalProdKg.toFixed(1),
@@ -2915,16 +2976,20 @@ async function buildWochenplanungData(reqDays) {
           herkunft:     hatNeuenBedarf ? 'neu' : 'offene MO',
         });
       }
+      // FBA-Neuproduktion gehört komplett in den Backlog, nicht nur die
+      // dringenden Fälle — sonst fehlt sichtbarer Produktionsbedarf.
+      // Dringend (Amazon-Reichweite < 21 Tage) = Priorität 3, alles andere
+      // zusammen mit der übrigen Zielreichweiten-Produktion = Priorität 4.
       for (const x of f.fbaAll) {
-        if (x.newProd > 0 && x.urgent) {
+        if (x.newProd > 0) {
           produktionsbacklog.push({
-            prioritaet:   3,
+            prioritaet:   x.urgent ? 3 : 4,
             familyKey:    f.familyKey,
             rohwareName:  f.rohwareName,
             sku:          x.skuBase,
             menge:        x.newProd,
             fuellstunden: null,
-            zweck:        'FBA-Nachschub dringend',
+            zweck:        x.urgent ? 'FBA-Nachschub dringend' : 'FBA-Nachschub',
             herkunft:     'neu',
           });
         }
@@ -3023,15 +3088,21 @@ app.get('/api/export/wochenplanung', async (req, res) => {
       'Neu produzieren (Stk.)', 'Los-Größe', 'Abfüllklasse', 'Dringlichkeit',
     ], versandFbaRows, [16, 36, 18, 22, 18, 20, 12, 14, 14]);
 
-    // ── Tab 5: Produzieren für FBM (MAIN Lager) ──
+    // ── Tab 5: Produzieren für FBM (MAIN Lager) — ALLE Größen informativ.
+    // Wichtig: Mittel-/Langsamdreher ohne Kundenauftrag sind hier rein
+    // theoretischer Forecast-Bedarf (Spalte "Backlog?" = Nein) — der treibt
+    // diese Woche KEINEN Einkauf/keine Demontage, nur der Produktionsbacklog-
+    // Tab ist tatsächlich handlungsrelevant.
     const produzierenFbmRows = data.families.flatMap(f => f.fbmProduction
       .filter(p => p.prodNeed > 0)
-      .map(p => [p.sku, p.name, p.abfuellklasse, p.prodNeed, p.lotSize, p.reichweiteWochen ?? '',
+      .map(p => [p.sku, p.name, p.abfuellklasse, p.prodNeed, p.tier,
+        (p.tier === 'schnelldreher' || p.hatKundenauftrag) ? 'Ja' : 'Nein',
+        p.lotSize, p.reichweiteWochen ?? '',
         dringend(p.reichweiteWochen !== null && p.reichweiteWochen < data.period.targetWeeks * 0.5)]));
     addSheet('Produzieren FBM', [
-      'SKU', 'Produkt', 'Abfüllklasse', 'Produzieren (Stk.)', 'Los-Größe',
-      'Reichweite (Wochen)', 'Dringlichkeit',
-    ], produzierenFbmRows, [16, 36, 12, 18, 12, 16, 14]);
+      'SKU', 'Produkt', 'Abfüllklasse', 'Produzieren (Stk.)', 'Tempo-Klasse', 'Backlog?',
+      'Los-Größe', 'Reichweite (Wochen)', 'Dringlichkeit',
+    ], produzierenFbmRows, [16, 36, 12, 18, 14, 10, 12, 16, 14]);
 
     // ── Tab: Demontage (Stufe 2 + 3 der Einkaufs-Entscheidungsreihenfolge) ──
     const demontageRows = [
@@ -3097,22 +3168,48 @@ app.get('/api/export/cowork-plan', async (req, res) => {
     const days = parseInt(req.query.days) || null;
     const data = await buildWochenplanungData(days);
     const weekOf = new Date().toISOString().slice(0, 10);
+    // Eindeutige Plan-ID (pro Woche) + deterministische Maßnahmen-IDs (pro
+    // SKU/Rohware) — ein erneuter Cowork-Lauf in derselben Woche erzeugt
+    // dieselben IDs, damit er in seinem eigenen Log/Claude-Log erkennen kann,
+    // was schon gebucht wurde (Absicherung gegen Doppelbuchung ist Sache des
+    // Cowork-Laufs selbst, hier nur die stabile ID dafür).
+    const planId = `WP-${weekOf}`;
+
+    const produktionsbacklog = data.produktionsbacklog.map(b => ({
+      ...b, id: `${planId}-PROD-${b.sku}`,
+    }));
+
+    // FBA-Sendeplan (Versand aus vorhandenem MAIN-Bestand) — fehlte bisher
+    // komplett im Cowork-Export. Eigene Liste, weil es keine Produktion ist,
+    // sondern reiner Versand bereits vorhandener Fertigware.
+    const fbaSendeplan = data.families.flatMap(f => f.fbaAll
+      .filter(x => x.sendNow > 0)
+      .map(x => ({
+        id: `${planId}-FBA-SEND-${x.skuBase}`,
+        sku: x.skuBase, familie: f.familyKey, stk: x.sendNow, dringend: x.urgent,
+      })));
 
     const demontage = data.families
       .filter(f => f.einkauf.demontageSaecke > 0)
-      .map(f => ({ sackSku: f.sack9Sku, familie: f.familyKey, saecke: f.einkauf.demontageSaecke }));
+      .map(f => ({ id: `${planId}-MO9-${f.sack9Sku}`, sackSku: f.sack9Sku, familie: f.familyKey, saecke: f.einkauf.demontageSaecke }));
 
     // Fertigwarendemontage (Stufe 3 der Einkaufs-Entscheidungsreihenfolge) —
     // eigene Liste, da es eine andere Maßnahme ist als die Säcke oben
     // (bricht eine Packungsgröße in Rohware zurück statt neuer -9-Säcke).
     const fertigwareDemontage = data.families.flatMap(f =>
-      f.einkauf.fertigwareDemontage.map(d => ({ sku: d.sku, familie: f.familyKey, stk: d.stk, kg: d.kg })));
+      f.einkauf.fertigwareDemontage.map(d => ({ id: `${planId}-FWDEM-${d.sku}`, sku: d.sku, familie: f.familyKey, stk: d.stk, kg: d.kg })));
 
+    // Nettobedarf (kg, exakt) vs. tatsächliche Bestellmenge (kg, nach Gebinde-
+    // rundung) klar getrennt — die Bestellung selbst läuft immer in ganzen
+    // Säcken, der Nettobedarf ist nur die Rechengrundlage dafür.
     const einkauf = data.families
       .filter(f => f.einkauf.stillBuySacks > 0)
       .map(f => ({
+        id: `${planId}-BUY-${f.rohwareNr}`,
         rohwareNr: f.rohwareNr, familie: f.familyKey,
-        saecke: f.einkauf.stillBuySacks, kg: f.einkauf.stillToBuyKg,
+        nettobedarfKg: f.einkauf.stillToBuyKg,
+        saecke: f.einkauf.stillBuySacks,
+        bestellmengeKg: +(f.einkauf.stillBuySacks * f.sackKg).toFixed(1),
         dringend: f.einkauf.rohwareUrgent,
       }));
 
@@ -3121,22 +3218,28 @@ app.get('/api/export/cowork-plan', async (req, res) => {
     // können, statt dieselben Regeln ein zweites Mal zu pflegen (geschützte
     // Reichweite = FW_DEMONTAGE_SCHUTZ_WOCHEN, siehe Fertigwarendemontage oben
     // — unterhalb dieser Reichweite ab aktuellem Bestand nicht mehr anbrechen).
+    // physischerBestandStk = MRPeasy "Verfügbar" (mainAvailOf) — AUSDRÜCKLICH
+    // nicht um erwartete Mengen aus offenen MOs erhöht; für Ad-hoc-Umpack-
+    // entscheidungen unter der Woche ist nur der tatsächlich vorhandene freie
+    // Bestand relevant, nicht was theoretisch noch fertig werden könnte.
     const absatzdaten = data.families.flatMap(f => f.fbmProduction.map(p => ({
       sku: p.sku, familie: f.familyKey, rohwareNr: f.rohwareNr,
-      velocityPW: p.velocityPW, currentStk: p.current,
+      velocityPW: p.velocityPW, physischerBestandStk: p.current,
       reichweiteWochen: p.reichweiteWochen,
       geschuetzteReichweiteWochen: FW_DEMONTAGE_SCHUTZ_WOCHEN,
       geschuetzterBestandStk: +(p.velocityPW * FW_DEMONTAGE_SCHUTZ_WOCHEN).toFixed(1),
     })));
 
     res.json({
+      planId,
       weekOf,
       hinweis: 'Vorschlag zur Freigabe — vor dem Anlegen in MRPeasy David zeigen.',
-      produktionsbacklog: data.produktionsbacklog,
+      produktionsbacklog,
+      fbaSendeplan,
       absatzdaten,
       demontage,
       fertigwareDemontage,
-      teileUmbuchenNoetig: data.produktionsbacklog.length > 0 || demontage.length > 0 || fertigwareDemontage.length > 0,
+      teileUmbuchenNoetig: produktionsbacklog.length > 0 || demontage.length > 0 || fertigwareDemontage.length > 0,
       einkauf,
     });
   } catch (e) {

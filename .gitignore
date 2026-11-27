@@ -18,6 +18,7 @@ purchase-orders.json
 stock-lots.json
 production-orders.json
 stock-history.json
+excluded-orders.json
 
 # OS
 .DS_Store
