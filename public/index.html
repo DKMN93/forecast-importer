@@ -615,9 +615,14 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
           <div style="margin:20px 0 12px;font-size:0.78rem;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted)">Produktion</div>
           <div class="form-grid">
             <div class="form-group">
-              <label class="form-label">Lagerhaltungs-Schwelle (Stk./Woche)</label>
+              <label class="form-label">Schnelldreher-Schwelle (Stk./Woche)</label>
               <input type="number" id="cfg_min_velocity" value="10" min="0" max="1000" step="1" />
-              <p class="form-hint">Ab diesem Verkauf/Woche wird eine Packungsgröße aktiv bevorratet (bekommt Anteil am Sack-Rest beim Einkauf eines vollen Rohware-Sacks). Darunter nur exakter Bedarf (JIT), kein Puffer.</p>
+              <p class="form-hint">Ab diesem Verkauf/Woche kommt eine Packungsgröße in den wöchentlichen Produktionsbacklog (Vorproduktion zur Zielreichweite). Darunter rein Ad-hoc über das Tagesgeschäft.</p>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Langsamdreher-Grenze (Stk./Woche)</label>
+              <input type="number" id="cfg_adhoc_max_velocity" value="5" min="0" max="1000" step="1" />
+              <p class="form-hint">Unter diesem Wert gilt eine Größe als Langsamdreher (nur zur Einordnung/Anzeige, noch ohne eigene Planungslogik). Dazwischen = Mitteldreher, zunächst ebenfalls Ad-hoc.</p>
             </div>
           </div>
 
@@ -792,6 +797,8 @@ const SYNC_SOURCES = [
     accept: '.csv', hint: 'stock_lots_*.csv aus MRPeasy — eine Datei, füllt Lagerbestand (alle Standorte) und Chargen/MHD für Buyback' },
   { key: 'purchaseOrders', label: 'Bestellungen', endpoints: ['/api/upload-purchase-orders'],
     accept: '.csv', hint: 'purchase_orders_*.csv aus MRPeasy' },
+  { key: 'productionOrders', label: 'Fertigungsaufträge', endpoints: ['/api/upload-production-orders'],
+    accept: '.csv', hint: 'production_orders_*.csv aus MRPeasy (offene MOs) — verhindert doppelte Produktionsvorschläge im Backlog' },
   { key: 'fbaStock', label: 'Sellerboard Lager', endpoints: ['/api/upload-sellerboard-lager'],
     accept: '.xlsx,.xls', hint: 'Sellerboard Lager-Export (FBA-Bestand)' },
   { key: 'fbaShipments', label: 'Sellerboard Sendungen', endpoints: ['/api/upload-sellerboard-shipments'],
@@ -1761,6 +1768,7 @@ async function loadSettings() {
     document.getElementById('cfg_fbm_days').value      = cfg.fbmTargetDays    || 50;
     document.getElementById('cfg_fba_days').value      = cfg.fbaTargetDays    || 35;
     document.getElementById('cfg_min_velocity').value  = cfg.minVelocityForStock ?? 10;
+    document.getElementById('cfg_adhoc_max_velocity').value = cfg.adHocMaxVelocity ?? 5;
   } catch (e) {}
 }
 
@@ -1775,6 +1783,7 @@ async function saveSettings() {
     fbmTargetDays:     document.getElementById('cfg_fbm_days').value,
     fbaTargetDays:     document.getElementById('cfg_fba_days').value,
     minVelocityForStock: document.getElementById('cfg_min_velocity').value,
+    adHocMaxVelocity:  document.getElementById('cfg_adhoc_max_velocity').value,
   };
   try {
     await api('/config', { method: 'POST', body: JSON.stringify(body) });
@@ -2181,7 +2190,7 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
           <td style="text-align:right">${fmt(p.current)}${p.expiredStk > 0 ? `<div style="font-size:0.68rem;color:var(--danger)">− ${fmt(p.expiredStk)} abgelaufen</div>` : ''}</td>
           <td style="text-align:right">${p.velocityPW > 0 ? p.velocityPW.toLocaleString('de', {minimumFractionDigits:1, maximumFractionDigits:1}) : '—'}</td>
           <td style="text-align:right">${fmt(p.target)}</td>
-          <td style="text-align:right;color:var(--danger);font-weight:700">${fmt(p.prodNeed)}${!p.isActiveStock ? ' <span class="badge badge-muted" style="font-size:0.65rem" title="Verkauf unter der Lagerhaltungs-Schwelle (' + d.period.minVelocityForStock + ' Stk./Woche) — nur exakter Bedarf, kein Sack-Puffer">JIT</span>' : ''}</td>
+          <td style="text-align:right;color:var(--danger);font-weight:700">${fmt(p.prodNeed)}${!p.isActiveStock ? ' <span class="badge badge-muted" style="font-size:0.65rem" title="Verkauf unter der Schnelldreher-Schwelle (' + d.period.minVelocityForStock + ' Stk./Woche) — läuft rein Ad-hoc über das Tagesgeschäft, nicht im wöchentlichen Produktionsbacklog">Ad-hoc</span>' : ''}</td>
           <td style="text-align:right">${fmt(p.lotSize)}</td>
           <td style="text-align:right;${rwColor}">${p.reichweiteWochen !== null ? p.reichweiteWochen.toLocaleString('de', {minimumFractionDigits:1, maximumFractionDigits:1}) + ' Wo.' : '—'}</td>
         </tr>`;
@@ -2218,6 +2227,68 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
         <span class="wp-badge">0 SKUs</span>
       </div>
       <div class="wp-empty">Kein FBM-Produktionsbedarf im aktuellen Zeitraum.</div>
+    </div>`;
+  }
+
+  // ── Sektion: Produktionsbacklog (priorisiert, kein Dienstag/Donnerstag-Modell) ──
+  const backlog = d.produktionsbacklog || [];
+  let sectionBacklog = '';
+  const prioMeta = {
+    1: { label: 'Kundenauftrag',        color: 'var(--danger)' },
+    2: { label: 'Schnelldreher kritisch', color: 'var(--danger)' },
+    3: { label: 'FBA dringend',         color: 'var(--warn)' },
+    4: { label: 'Zielreichweite',       color: 'var(--muted)' },
+  };
+  if (backlog.length) {
+    let backlogRows = '';
+    let lastPrio = null;
+    backlog.forEach(b => {
+      if (b.prioritaet !== lastPrio) {
+        lastPrio = b.prioritaet;
+        const m = prioMeta[b.prioritaet] || { label: String(b.prioritaet), color: 'var(--muted)' };
+        backlogRows += `<tr style="background:var(--surface2)">
+          <td colspan="7" style="font-size:0.72rem;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:${m.color};padding:8px 16px">Priorität ${b.prioritaet} — ${m.label}</td>
+        </tr>`;
+      }
+      backlogRows += `<tr>
+        <td>${b.familyKey}</td>
+        <td style="font-size:0.78rem;color:var(--muted)">${b.rohwareName}</td>
+        <td><strong>${b.sku}</strong></td>
+        <td style="text-align:right">${fmt(b.menge)}</td>
+        <td style="text-align:right">${b.fuellstunden != null ? b.fuellstunden.toLocaleString('de', {minimumFractionDigits:1, maximumFractionDigits:1}) + ' Std.' : '—'}</td>
+        <td>${b.zweck}</td>
+        <td><span class="badge badge-muted">${b.herkunft}</span></td>
+      </tr>`;
+    });
+    sectionBacklog = `
+    <div class="wp-section">
+      <div class="wp-section-header">
+        <span style="font-size:1.1rem">🗂️</span>
+        <h3>Produktionsbacklog</h3>
+        <span class="wp-badge">${backlog.length} Position${backlog.length !== 1 ? 'en' : ''}</span>
+      </div>
+      <div style="padding:10px 20px;font-size:0.78rem;color:var(--muted);border-bottom:1px solid var(--border)">
+        Keine Dienstag/Donnerstag-Zuordnung und keine Kapazitätsgrenze — eine priorisierte Liste, die über beide Produktionstage abgearbeitet wird, so viel wie geschafft wird. Füllstunden sind reine Orientierung.
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr>
+          <th>Familie</th><th>Rohware</th><th>SKU</th>
+          <th style="text-align:right">Menge</th>
+          <th style="text-align:right">Füllstunden</th>
+          <th>Zweck</th><th>Herkunft</th>
+        </tr></thead>
+        <tbody>${backlogRows}</tbody>
+      </table></div>
+    </div>`;
+  } else {
+    sectionBacklog = `
+    <div class="wp-section">
+      <div class="wp-section-header">
+        <span style="font-size:1.1rem">🗂️</span>
+        <h3>Produktionsbacklog</h3>
+        <span class="wp-badge">0 Positionen</span>
+      </div>
+      <div class="wp-empty">Aktuell kein Bedarf im Produktionsbacklog.</div>
     </div>`;
   }
 
@@ -2496,6 +2567,7 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
   // Transit-/Zwischenlager gibt es keinen eigenen Umlagerungsschritt mehr,
   // Versand und Produktion FBA sind zu einem Tab zusammengelegt.
   const wpTabs = [
+    { key: 'backlog',     label: 'Produktionsbacklog', icon: '🗂️', content: sectionBacklog, count: backlog.length, urgent: backlog.some(b => b.prioritaet <= 2) },
     { key: 'einkauf',     label: 'Einkauf',           icon: '🛒', content: section4,  count: kaufenFam.length,    urgent: d.summary.rohwareDringend > 0 },
     { key: 'prod-main',   label: 'Produktion Main',   icon: '📦', content: section3,  count: fbmLines.length },
     { key: 'versand',     label: 'Versand & Produktion FBA', icon: '✈️', content: section1, count: fbaVersand.length, urgent: d.summary.fbaDringend > 0 },

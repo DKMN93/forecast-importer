@@ -173,6 +173,7 @@ app.get('/api/config', (req, res) => {
     fbmTargetDays:     cfg.fbmTargetDays     || 30,
     fbaTargetDays:     cfg.fbaTargetDays     || 35,
     minVelocityForStock: cfg.minVelocityForStock || 10,
+    adHocMaxVelocity:  cfg.adHocMaxVelocity  || 5,
     configured:        !!(cfg.shopifyDomain && cfg.shopifyToken),
     deployedAt:        SERVER_START,
   });
@@ -182,7 +183,7 @@ app.post('/api/config', (req, res) => {
   const cfg = loadConfig();
   const { shopifyDomain, shopifyToken, shopifyClientId, shopifyClientSecret,
           targetMonths, forecastDays, lieferzeitWochen,
-          rohwareTargetDays, fbmTargetDays, fbaTargetDays, minVelocityForStock } = req.body;
+          rohwareTargetDays, fbmTargetDays, fbaTargetDays, minVelocityForStock, adHocMaxVelocity } = req.body;
 
   if (shopifyDomain)       cfg.shopifyDomain       = shopifyDomain.replace(/^https?:\/\//, '').replace(/\/$/, '');
   if (shopifyClientId)     cfg.shopifyClientId     = shopifyClientId;
@@ -195,6 +196,7 @@ app.post('/api/config', (req, res) => {
   if (fbmTargetDays)       cfg.fbmTargetDays       = parseInt(fbmTargetDays);
   if (fbaTargetDays)       cfg.fbaTargetDays       = parseInt(fbaTargetDays);
   if (minVelocityForStock !== undefined && minVelocityForStock !== '') cfg.minVelocityForStock = parseFloat(minVelocityForStock);
+  if (adHocMaxVelocity !== undefined && adHocMaxVelocity !== '') cfg.adHocMaxVelocity = parseFloat(adHocMaxVelocity);
 
   saveConfig(cfg);
   res.json({ ok: true });
@@ -366,6 +368,8 @@ const FBA_STOCK_FILE     = path.join(DATA_DIR, 'fba-stock.json');
 const FBA_SHIPMENTS_FILE = path.join(DATA_DIR, 'fba-shipments.json');
 const PO_FILE            = path.join(DATA_DIR, 'purchase-orders.json');
 const STOCK_LOTS_FILE     = path.join(DATA_DIR, 'stock-lots.json');
+const MO_FILE             = path.join(DATA_DIR, 'production-orders.json');
+const STOCK_HISTORY_FILE  = path.join(DATA_DIR, 'stock-history.json');
 
 function loadStock() {
   try { return JSON.parse(fs.readFileSync(STOCK_FILE, 'utf8')); }
@@ -386,6 +390,29 @@ function loadFbaShipments() {
 function loadPurchaseOrders() {
   try { return JSON.parse(fs.readFileSync(PO_FILE, 'utf8')); }
   catch { return { incoming: {} }; }
+}
+function loadProductionOrders() {
+  try { return JSON.parse(fs.readFileSync(MO_FILE, 'utf8')); }
+  catch { return { open: {} }; }
+}
+
+// ─── Bestands-Historie (Out-of-Stock-Tracking) ───────────────────────────────
+// Sammelt ab sofort einen Tages-Snapshot je SKU (Main + FBA), dauerhaft auf dem
+// Railway-Volume. Bewusst noch KEINE automatische Forecast-Korrektur — nur
+// Rohdaten für eine spätere Auswertung. Ein fehlender Tag bedeutet "kein
+// Snapshot", nicht "Bestand 0" (Aufrufer müssen das selbst so behandeln).
+// Lokaler Nullbestand ist wegen der In-Time-Produktion kein verlässliches
+// Stockout-Signal — die Historie wird trotzdem für beide Lager gesammelt.
+function loadStockHistory() {
+  try { return JSON.parse(fs.readFileSync(STOCK_HISTORY_FILE, 'utf8')); }
+  catch { return { days: {} }; }
+}
+function appendStockHistorySnapshot(kind, snapshotMap) {
+  const hist = loadStockHistory();
+  const todayKey = new Date().toISOString().slice(0, 10);
+  if (!hist.days[todayKey]) hist.days[todayKey] = {};
+  hist.days[todayKey][kind] = snapshotMap; // mehrfacher Upload am selben Tag überschreibt
+  fs.writeFileSync(STOCK_HISTORY_FILE, JSON.stringify(hist, null, 2));
 }
 function loadStockLots() {
   try { return JSON.parse(fs.readFileSync(STOCK_LOTS_FILE, 'utf8')); }
@@ -474,6 +501,9 @@ app.post('/api/upload-stock', upload.single('file'), (req, res) => {
 
     const now = new Date().toISOString();
     fs.writeFileSync(STOCK_FILE, JSON.stringify({ updatedAt: now, items: stockMain }, null, 2));
+    appendStockHistorySnapshot('main', Object.fromEntries(
+      Object.entries(stockMain).map(([sku, v]) => [sku, v.available])
+    ));
 
     // stock-full: gewichteten Ø-Einheitspreis berechnen und speichern
     const fullItemsArr = Object.values(stockFull).map(it => {
@@ -1461,6 +1491,9 @@ app.post('/api/upload-sellerboard-lager', upload.single('file'), (req, res) => {
     }
 
     fs.writeFileSync(FBA_STOCK_FILE, JSON.stringify({ updatedAt: new Date().toISOString(), items }, null, 2));
+    appendStockHistorySnapshot('fba', Object.fromEntries(
+      Object.entries(items).map(([sku, v]) => [sku, v.fbaStock])
+    ));
     res.json({ ok: true, skuCount: Object.keys(items).length });
   } catch (e) {
     console.error(e);
@@ -1666,6 +1699,64 @@ app.post('/api/upload-purchase-orders', upload.single('file'), (req, res) => {
 
 app.get('/api/purchase-orders', (req, res) => res.json(loadPurchaseOrders()));
 
+// ─── Fertigungsaufträge (Production Orders) Upload ───────────────────────────
+// Offene, noch nicht fertige MOs aus MRPeasy (/production/orders/list-csv).
+// Zweck: 1) verhindert, dass ein erneuter Wochenlauf bereits geplante Mengen
+// doppelt vorschlägt (rawNeed wird um offeneMoQty reduziert); 2) der Rohware-
+// Ertrag offener Demontage-MOs zählt wie eine offene Bestellung im Pool;
+// 3) MOs mit Kundenauftrags-Bezug bekommen Priorität 1 im Produktionsbacklog.
+// Spaltennamen sind nicht an einem echten Export verifiziert — Pflichtspalten
+// fehlen → klarer Fehler statt stiller Fehlannahme.
+app.post('/api/upload-production-orders', upload.single('file'), (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'Keine Datei' });
+    const text = req.file.buffer.toString('utf8').replace(/^﻿/, '');
+    const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+    if (!lines.length) return res.status(400).json({ error: 'Leere Datei' });
+
+    const parseRow = l => l.split(';').map(v => v.replace(/^"|"$/g, '').trim());
+    const headers = parseRow(lines[0]);
+    const idx = name => headers.indexOf(name);
+
+    const iNr       = idx('Nummer');
+    const iSku      = idx('Artikelnr.');
+    const iMenge    = idx('Menge');
+    const iStatus   = idx('Status');
+    // Mögliche Spaltennamen für den Kundenauftrags-Bezug — je nachdem, wie
+    // MRPeasy die Spalte nennt; erster Treffer gewinnt, keiner gefunden ist
+    // kein Fehler (nur Priorität-1-Erkennung entfällt dann).
+    const iCo = ['Kundenauftrag', 'Auftrag', 'Verkaufsauftrag', 'CO'].map(idx).find(i => i >= 0) ?? -1;
+
+    if (iSku === -1 || iMenge === -1) return res.status(400).json({ error: 'Unbekanntes Format – Artikelnr. oder Menge nicht gefunden' });
+
+    const pf = v => parseFloat((v || '0').replace(',', '.')) || 0;
+    const open = {}; // Artikelnr. → { qty, orders: [{moNr, menge, status, co}] }
+
+    for (let i = 1; i < lines.length; i++) {
+      const cols   = parseRow(lines[i]);
+      const status = iStatus >= 0 ? cols[iStatus] : '';
+      if (status === 'Fertig') continue; // nur offene MOs zählen
+
+      const sku   = cols[iSku];
+      const menge = pf(cols[iMenge]);
+      if (!sku || menge <= 0) continue;
+
+      const co = iCo >= 0 ? (cols[iCo] || '') : '';
+      if (!open[sku]) open[sku] = { sku, qty: 0, orders: [] };
+      open[sku].qty += menge;
+      open[sku].orders.push({ moNr: cols[iNr] || '', menge, status, co });
+    }
+
+    fs.writeFileSync(MO_FILE, JSON.stringify({ updatedAt: new Date().toISOString(), open }, null, 2));
+    res.json({ ok: true, skuCount: Object.keys(open).length });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get('/api/production-orders', (req, res) => res.json(loadProductionOrders()));
+
 // ─── Sync-Status (Datenimport-Übersicht für die Sync-Ansicht) ────────────────
 // Ein Endpunkt, der für jede Importquelle Zeitstempel + Kurzstatistik liefert,
 // statt dass das Frontend 6-7 einzelne GETs zusammensuchen muss.
@@ -1675,6 +1766,7 @@ app.get('/api/sync-status', (req, res) => {
   const stockData    = loadStock();
   const lotsData     = loadStockLots();
   const poData       = loadPurchaseOrders();
+  const moData       = loadProductionOrders();
   const fbaStockData = loadFbaStock();
   const fbaShipData  = loadFbaShipments();
 
@@ -1694,6 +1786,8 @@ app.get('/api/sync-status', (req, res) => {
         stat: `${Object.keys(stockData.items || {}).length} SKUs · ${lotCount} Chargen` },
       { key: 'purchaseOrders', updatedAt: poData.updatedAt || null,
         stat: `${Object.keys(poData.incoming || {}).length} offene Positionen` },
+      { key: 'productionOrders', updatedAt: moData.updatedAt || null,
+        stat: `${Object.keys(moData.open || {}).length} offene MOs` },
       { key: 'fbaStock', updatedAt: fbaStockData.updatedAt || null,
         stat: `${Object.keys(fbaStockData.items || {}).length} FBA-SKUs` },
       { key: 'fbaShipments', updatedAt: fbaShipData.updatedAt || null,
@@ -2339,6 +2433,7 @@ async function buildWochenplanungData(reqDays) {
     const rohwareTargetDays = cfg.rohwareTargetDays || 28;
     const fbaTargetDays     = cfg.fbaTargetDays     || 35;
     const minVelocityForStock = cfg.minVelocityForStock || 10;
+    const adHocMaxVelocity  = cfg.adHocMaxVelocity  || 5;
     const targetWeeks       = fbmTargetDays / 7;
 
     const artData      = loadArticles();
@@ -2354,7 +2449,10 @@ async function buildWochenplanungData(reqDays) {
     const poData       = loadPurchaseOrders();
     const poIncoming   = poData.incoming || {};
     const lotsBySku    = loadStockLots().lots || {};
+    const moOpen       = loadProductionOrders().open || {};
     const today        = new Date(); today.setHours(0, 0, 0, 0);
+    const moOpenQtyOf  = sku => (moOpen[sku] || {}).qty || 0;
+    const moHasCoOf    = sku => ((moOpen[sku] || {}).orders || []).some(o => !!o.co);
 
     // Abgelaufene Chargen dürfen nirgends als verfügbar gelten — weder für den
     // Einkauf-Pool noch für Produktions-/Versand-Entscheidungen. Nur fürs
@@ -2460,11 +2558,21 @@ async function buildWochenplanungData(reqDays) {
         const velocityPW  = weeks > 0 ? totalUnits / weeks : 0;
         const targetStk   = Math.ceil(velocityPW * targetWeeks);
         const current     = mainAvailOf(sku);
-        const rawNeed     = Math.max(0, targetStk - current);
+        // Bereits offene, noch nicht fertige MOs decken einen Teil des Bedarfs
+        // bereits ab — ohne das würde ein erneuter Wochenlauf dieselbe Menge
+        // nochmal vorschlagen, solange die alte MO noch nicht fertig ist.
+        const moQty       = moOpenQtyOf(sku);
+        const rawNeed      = Math.max(0, targetStk - current - moQty);
         const lotSize     = sackKg > 0 && art.weightKg > 0
           ? Math.ceil(sackKg * 1000 / (art.weightKg * 1000))
           : 1;
         const reichweiteWochen = velocityPW > 0 ? +(current / velocityPW).toFixed(1) : null;
+        // Tempo-Klassen: Schnelldreher kommen in den wöchentlichen
+        // Produktionsbacklog, Mittel-/Langsamdreher bleiben rein Ad-hoc (siehe
+        // bestehende Tagesgeschäft-Skills) — hier nur zur Einordnung/Anzeige,
+        // keine Mengen-Logik mehr daran gekoppelt.
+        const tier = velocityPW >= minVelocityForStock ? 'schnelldreher'
+          : velocityPW >= adHocMaxVelocity ? 'mitteldreher' : 'langsamdreher';
 
         fbmProduction.push({
           sku,
@@ -2477,38 +2585,23 @@ async function buildWochenplanungData(reqDays) {
           current,
           expiredStk:      mainExpiredOf(sku),
           target:          targetStk,
+          moOpenQty:       moQty,
           rawNeed,
           lotSize,
-          prodNeed:        0, // unten befüllt — siehe Sack-Verteilung
-          isActiveStock:   velocityPW >= minVelocityForStock,
+          // Kein Sack-Runden mehr: es wird exakt der berechnete Bedarf
+          // produziert, nicht auf volle Rohware-Säcke aufgerundet. Überschuss
+          // eines angebrochenen Sacks bleibt im Rohwarenpool liegen (s.o.).
+          prodNeed:        rawNeed,
+          tier,
+          isActiveStock:   tier === 'schnelldreher',
+          hatOffeneMo:     moQty > 0,
+          hatKundenauftrag: moHasCoOf(sku),
+          // Füllstunden sind reine Orientierungsgröße für den Produktionsmit-
+          // arbeiter (kein Kapazitäts-/Zeitlimit) — siehe Produktionsbacklog.
+          fuellstunden:    art.fuellrateProStunde > 0 ? +(rawNeed / art.fuellrateProStunde).toFixed(2) : null,
           reichweiteWochen,
           fuellrateProStunde: art.fuellrateProStunde || 0,
         });
-      }
-
-      // Produktion wird nicht mehr pro Größe einzeln auf einen vollen Sack
-      // aufgerundet — das führte bei Familien mit Bedarf in mehreren Größen zu
-      // massiver Überproduktion (z.B. 100kg vorgeschlagen bei 4,9kg echtem
-      // Bedarf, weil jede Größe für sich auf einen ganzen 25kg-Sack aufrundete).
-      // Jetzt: Gesamtbedarf der Familie einmal auf volle Säcke aufrunden: der
-      // "Sack-Rest" (surplusKg) geht proportional nur an Größen mit echtem
-      // Lagerabsatz oberhalb von minVelocityForStock (Schnelldreher) — alles
-      // darunter läuft rein JIT (nur der tatsächlich berechnete Bedarf, kein
-      // Lagerpuffer). Übrig gebliebene lose Rohware aus einem angebrochenen
-      // Sack bleibt einfach im Rohwarenpool liegen (siehe oben).
-      const needSizes   = fbmProduction.filter(p => p.rawNeed > 0);
-      const totalNeedKg = needSizes.reduce((s, p) => s + p.rawNeed * p.weightKg, 0);
-      if (totalNeedKg > 0 && sackKg > 0) {
-        const sacksToOpen  = Math.ceil(totalNeedKg / sackKg);
-        const producibleKg = sacksToOpen * sackKg;
-        const surplusKg    = producibleKg - totalNeedKg;
-        const activeSizes  = needSizes.filter(p => p.isActiveStock);
-        const activeNeedKg = activeSizes.reduce((s, p) => s + p.rawNeed * p.weightKg, 0);
-        for (const p of needSizes) {
-          const needKg  = p.rawNeed * p.weightKg;
-          const extraKg = (p.isActiveStock && activeNeedKg > 0) ? surplusKg * (needKg / activeNeedKg) : 0;
-          p.prodNeed    = p.weightKg > 0 ? Math.floor((needKg + extraKg) / p.weightKg) : p.rawNeed;
-        }
       }
 
       const totalFbmKg = fbmProduction.reduce((s, p) => s + p.prodNeed * p.weightKg, 0);
@@ -2582,6 +2675,68 @@ async function buildWochenplanungData(reqDays) {
       // bevorzugt die 1kg-Variante (-5), sonst die erste gefundene Größe.
       const fbaResult = fbaResults.find(f => f.size === '5') || fbaResults[0] || null;
 
+      // Fertigwarendemontage vor Neueinkauf prüfen (Stufe 3 der Entscheidungs-
+      // reihenfolge: 1. lose Rohware, 2. geschlossene -9-Säcke, 3. Fertigware
+      // mit Überreichweite, 4. rechtzeitig eintreffende Bestellungen, 5. erst
+      // dann neu einkaufen). Eine andere Packungsgröße derselben Familie darf
+      // demontiert werden, wenn:
+      //  - ihre Reichweite > 12 Wochen beträgt (bei 0 Absatz in der
+      //    Forecast-Periode gilt automatisch der komplette freie Bestand,
+      //    da reichweite dann unendlich ist),
+      //  - danach mindestens 8 Wochen Reichweite stehen bleiben,
+      //  - die Charge laut Lot-Import noch mindestens MHD_EXTEND_MONTHS
+      //    Rest-MHD hat,
+      //  - der Anteil, der schon für FBA-Versand vorgesehen ist (sendNow),
+      //    ausgeschlossen bleibt — sonst würde derselbe Bestand doppelt
+      //    eingeplant (FBA-Versand UND Demontage gleichzeitig).
+      // "Verfügbar" (current/verfuegbar) ist in MRPeasy bereits ohne reservierte
+      // Bestände. Die eigentliche Ausführung bleibt Sache der bestehenden
+      // Skills (umpacken-bei-fehlender-rohware, ersatz-kleinere-gebinde) —
+      // hier nur Menge und Quelle, als einzige Berechnungsgrundlage dafür
+      // (keine redundante zweite Regel in den Tagesgeschäft-Skills pflegen).
+      const FW_DEMONTAGE_MIN_WOCHEN  = 12;
+      const FW_DEMONTAGE_SCHUTZ_WOCHEN = 8;
+      const fwDemontageCutoff = new Date(today);
+      fwDemontageCutoff.setDate(fwDemontageCutoff.getDate() + MHD_EXTEND_MONTHS * 30.44);
+      const fbaSendNowBySku = {};
+      for (const x of fbaResults) fbaSendNowBySku[x.skuBase] = x.sendNow;
+
+      let umpackbarKg = 0;
+      const fertigwareDemontage = [];
+      for (const p of fbmProduction) {
+        const fbaReserviert = fbaSendNowBySku[p.sku] || 0;
+        const frei = Math.max(0, p.current - fbaReserviert);
+        if (frei <= 0) continue;
+
+        const reichweite = p.velocityPW > 0 ? frei / p.velocityPW : Infinity;
+        if (reichweite <= FW_DEMONTAGE_MIN_WOCHEN) continue;
+
+        const schutzStk  = p.velocityPW * FW_DEMONTAGE_SCHUTZ_WOCHEN;
+        const surplusStk = Math.max(0, frei - schutzStk);
+        if (surplusStk <= 0) continue;
+
+        const validLots = (lotsBySku[p.sku] || []).filter(l => !isLotExpired(l, today));
+        const eligibleStk = validLots.reduce((s, l) => {
+          const mhd = parseDeDate(l.verfallsdatum);
+          return (mhd && mhd >= fwDemontageCutoff) ? s + (l.verfuegbar || 0) : s;
+        }, 0);
+        const stk = Math.min(surplusStk, eligibleStk);
+        if (stk <= 0) continue;
+
+        umpackbarKg += stk * p.weightKg;
+        fertigwareDemontage.push({ sku: p.sku, stk: +stk.toFixed(1), kg: +(stk * p.weightKg).toFixed(1) });
+      }
+
+      // Nicht mehr Fertigware demontieren als diese Woche tatsächlich gebraucht
+      // wird (Stufe 3 deckt nur den Rest nach Stufe 1+2, nicht beliebig viel).
+      const prodKgVorEinkauf     = totalFbmKg + totalFbaKg + direct9Kg;
+      const benoetigtNachPoolUnd9 = Math.max(0, prodKgVorEinkauf - poolKgForBuy);
+      if (umpackbarKg > benoetigtNachPoolUnd9) {
+        const scale = umpackbarKg > 0 ? benoetigtNachPoolUnd9 / umpackbarKg : 0;
+        for (const d of fertigwareDemontage) { d.kg = +(d.kg * scale).toFixed(1); d.stk = +(d.stk * scale).toFixed(1); }
+        umpackbarKg = benoetigtNachPoolUnd9;
+      }
+
       // Einkauf — offene Bestellungen (Bestellt/Neue Bestellung/Verschickt) abziehen.
       // PO-Matching läuft auf zwei Keys: die AXY-Rohware-Nr. (Alt-Bestellungen aus
       // der Zeit vor der Umstellung, die noch offen sein können) und die -9-SKU
@@ -2593,18 +2748,34 @@ async function buildWochenplanungData(reqDays) {
       const incomingKg    = (poEntryAxy ? poEntryAxy.totalKg : 0) + (poEntry9 ? poEntry9.totalKg : 0);
       const incomingOrders = [...(poEntryAxy ? poEntryAxy.orders : []), ...(poEntry9 ? poEntry9.orders : [])];
       const hasOverdue    = !!((poEntryAxy && poEntryAxy.hasOverdue) || (poEntry9 && poEntry9.hasOverdue));
-      const buyKg        = Math.max(0, totalProdKg - poolKgForBuy);
+      const buyKg        = Math.max(0, totalProdKg - poolKgForBuy - umpackbarKg);
       const stillToBuyKg = Math.max(0, buyKg - incomingKg);
       const buySacks     = buyKg       > 0 ? Math.ceil(buyKg       / sackKg) : 0;
       const stillBuySacks = stillToBuyKg > 0 ? Math.ceil(stillToBuyKg / sackKg) : 0;
 
+      // Wie viele -9-Säcke müssen dafür tatsächlich demontiert werden? Lose
+      // Rohware (partialRawKg) wird zuerst verbraucht, der Rest kommt aus dem
+      // übrig gebliebenen -9-Bestand (leftoverUnits9) — nur dieser Teil
+      // braucht eine neue Demontage-MO (für den Cowork-Export, Abschnitt E).
+      const ausGrossgebindeKg = Math.max(0, Math.min(totalProdKg, poolKgForBuy) - partialRawKg);
+      const demontageSaecke   = sackKg > 0 ? Math.ceil(Math.min(ausGrossgebindeKg, leftoverUnits9 * sackKg) / sackKg) : 0;
+
+      // Effektive Ziel-Reichweite: der globale Default (Lead Time + Slotting +
+      // Produktion + Puffer) gilt nur als Untergrenze — hat die Rohware-
+      // Artikelnummer eine gepflegte, längere Lieferzeit, zählt die (plus
+      // kleiner Produktions-/Slotting-Puffer von 5 Tagen).
+      const effektiveRohwareTargetDays = Math.max(
+        rohwareTargetDays,
+        rawArt && rawArt.leadTimeDays > 0 ? rawArt.leadTimeDays + 5 : 0
+      );
+
       // Rohware-Reichweite: wie viele Tage hält der aktuelle Pool bei der
-      // Ø-Verbrauchsrate aus dem Forecast-Zeitraum? Unter rohwareTargetDays
-      // (Lead Time + Slotting + Produktion + Puffer) ist Nachbestellen dringend —
-      // unabhängig davon, wie groß der Gesamtbedarf über den vollen Zeitraum ist.
+      // Ø-Verbrauchsrate aus dem Forecast-Zeitraum? Unter effektiveRohwareTargetDays
+      // ist Nachbestellen dringend — unabhängig davon, wie groß der Gesamtbedarf
+      // über den vollen Zeitraum ist.
       const avgKgPerDay = days > 0 ? totalProdKg / days : 0;
       const rohwareReichweiteTage = avgKgPerDay > 0 ? +(poolKg / avgKgPerDay).toFixed(1) : null;
-      const rohwareUrgent = stillBuySacks > 0 && rohwareReichweiteTage !== null && rohwareReichweiteTage < rohwareTargetDays;
+      const rohwareUrgent = stillBuySacks > 0 && rohwareReichweiteTage !== null && rohwareReichweiteTage < effektiveRohwareTargetDays;
       // Pool (lose Rohware + -9 Gebinde) ist komplett leer — unabhängig davon, ob
       // aktuell ein Produktionsbedarf berechnet wurde (der Downstream-Bestand kann
       // die Lücke gerade noch überdecken). Ohne Lagerpuffer entsteht bei der
@@ -2640,6 +2811,9 @@ async function buildWochenplanungData(reqDays) {
           totalProdKg:  +totalProdKg.toFixed(1),
           poolKg:       +poolKg.toFixed(1),
           poolExpiredKg,
+          umpackbarKg:  +umpackbarKg.toFixed(1),
+          fertigwareDemontage,
+          demontageSaecke,
           buyKg:        +buyKg.toFixed(1),
           buySacks,
           incomingKg:   +incomingKg.toFixed(1),
@@ -2648,6 +2822,7 @@ async function buildWochenplanungData(reqDays) {
           stillToBuyKg: +stillToBuyKg.toFixed(1),
           stillBuySacks,
           rohwareReichweiteTage,
+          effektiveRohwareTargetDays,
           rohwareUrgent,
           poolEmpty,
         },
@@ -2676,6 +2851,51 @@ async function buildWochenplanungData(reqDays) {
       return bTotalProd - aTotalProd;
     });
 
+    // ─── Produktionsbacklog ──────────────────────────────────────────────────
+    // Eine priorisierte Liste statt einer Dienstag/Donnerstag-Kapazitätsplanung
+    // — der Produktionsmitarbeiter arbeitet sie über beide Tage ab, so viel wie
+    // er schafft. Füllstunden sind reine Orientierung, keine Kapazitätsgrenze.
+    // Mittel-/Langsamdreher ohne Kundenauftragsbezug tauchen hier bewusst nicht
+    // auf — die bleiben rein Ad-hoc über die bestehenden Tagesgeschäft-Skills.
+    const produktionsbacklog = [];
+    for (const f of families) {
+      for (const p of f.fbmProduction) {
+        const istSchnelldreher = p.tier === 'schnelldreher';
+        const hatNeuenBedarf   = p.prodNeed > 0;
+        if (!istSchnelldreher && !p.hatKundenauftrag) continue;
+        if (!hatNeuenBedarf && !p.hatKundenauftrag) continue;
+
+        const kritischeReichweite = p.reichweiteWochen !== null && p.reichweiteWochen < targetWeeks;
+        const prioritaet = p.hatKundenauftrag ? 1 : (istSchnelldreher && kritischeReichweite) ? 2 : 4;
+
+        produktionsbacklog.push({
+          prioritaet,
+          familyKey:    f.familyKey,
+          rohwareName:  f.rohwareName,
+          sku:          p.sku,
+          menge:        hatNeuenBedarf ? p.prodNeed : p.moOpenQty,
+          fuellstunden: p.fuellstunden,
+          zweck:        p.hatKundenauftrag ? 'Kundenauftrag' : 'Zielreichweite',
+          herkunft:     hatNeuenBedarf ? 'neu' : 'offene MO',
+        });
+      }
+      for (const x of f.fbaAll) {
+        if (x.newProd > 0 && x.urgent) {
+          produktionsbacklog.push({
+            prioritaet:   3,
+            familyKey:    f.familyKey,
+            rohwareName:  f.rohwareName,
+            sku:          x.skuBase,
+            menge:        x.newProd,
+            fuellstunden: null,
+            zweck:        'FBA-Nachschub dringend',
+            herkunft:     'neu',
+          });
+        }
+      }
+    }
+    produktionsbacklog.sort((a, b) => (a.prioritaet - b.prioritaet) || a.familyKey.localeCompare(b.familyKey));
+
     // Summary
     const summary = {
       zuVersenden:       families.reduce((s, f) => s + f.fbaAll.reduce((ss, x) => ss + x.sendNow, 0), 0),
@@ -2698,13 +2918,14 @@ async function buildWochenplanungData(reqDays) {
     };
 
     return {
-      period:    { days, weeks: +weeks.toFixed(2), targetWeeks: +targetWeeks.toFixed(2), minVelocityForStock },
+      period:    { days, weeks: +weeks.toFixed(2), targetWeeks: +targetWeeks.toFixed(2), minVelocityForStock, adHocMaxVelocity },
       updatedAt: {
         articles: artData.updatedAt || null,
         main:     mainData.updatedAt || null,
         fba:      fbaData.updatedAt || null,
       },
       families,
+      produktionsbacklog,
       summary,
     };
 }
@@ -2741,13 +2962,16 @@ app.get('/api/export/wochenplanung', async (req, res) => {
       .map(f => [
         f.rohwareNr, f.rohwareName, f.familyKey,
         f.einkauf.stillBuySacks, f.einkauf.stillToBuyKg,
-        f.einkauf.rohwareReichweiteTage ?? '',
+        f.einkauf.rohwareReichweiteTage ?? '', f.einkauf.effektiveRohwareTargetDays,
+        f.einkauf.fertigwareDemontage.length > 0
+          ? f.einkauf.fertigwareDemontage.map(d => `${d.sku}: ${d.stk} Stk.`).join(', ')
+          : '',
         dringend(f.einkauf.rohwareUrgent),
       ]);
     addSheet('Einkaufen', [
       'Rohware-Nr.', 'Rohware', 'Familie', 'Noch kaufen (Säcke)', 'Noch kaufen (KG)',
-      'Reichweite (Tage)', 'Dringlichkeit',
-    ], einkaufRows, [14, 40, 16, 18, 18, 16, 14]);
+      'Reichweite (Tage)', 'Ziel-Reichweite (Tage, inkl. Lieferzeit)', 'Fertigwarendemontage statt Neukauf', 'Dringlichkeit',
+    ], einkaufRows, [14, 40, 16, 18, 18, 16, 28, 36, 14]);
 
     // ── Tab 2: Versand & Produktion FBA ── (ein Schritt: FNSKU sitzt schon seit
     // der Produktion auf dem Label, kein Zwischenlager/Umlagerung mehr nötig)
@@ -2773,6 +2997,28 @@ app.get('/api/export/wochenplanung', async (req, res) => {
       'Reichweite (Wochen)', 'Dringlichkeit',
     ], produzierenFbmRows, [16, 36, 12, 18, 12, 16, 14]);
 
+    // ── Tab: Demontage (Stufe 2 + 3 der Einkaufs-Entscheidungsreihenfolge) ──
+    const demontageRows = [
+      ...data.families.filter(f => f.einkauf.demontageSaecke > 0).map(f =>
+        ['-9-Sack', f.sack9Sku, f.familyKey, f.einkauf.demontageSaecke, 'Säcke']),
+      ...data.families.flatMap(f => f.einkauf.fertigwareDemontage.map(d =>
+        ['Fertigware', d.sku, f.familyKey, d.stk, 'Stk.'])),
+    ];
+    addSheet('Demontage', [
+      'Art', 'SKU', 'Familie', 'Menge', 'Einheit',
+    ], demontageRows, [14, 20, 16, 12, 10]);
+
+    // ── Tab: Produktionsbacklog (priorisiert, kein Dienstag/Donnerstag-Modell) ──
+    const prioLabel = p => ({ 1: '1 – Kundenauftrag', 2: '2 – Schnelldreher kritisch', 3: '3 – FBA dringend', 4: '4 – Zielreichweite' })[p] || p;
+    const backlogRows = data.produktionsbacklog.map(b => [
+      prioLabel(b.prioritaet), b.familyKey, b.rohwareName, b.sku, b.menge,
+      b.fuellstunden ?? '', b.zweck, b.herkunft,
+    ]);
+    addSheet('Produktionsbacklog', [
+      'Priorität', 'Familie', 'Rohware', 'SKU', 'Menge (Stk.)',
+      'Füllstunden (Orientierung)', 'Zweck', 'Herkunft',
+    ], backlogRows, [24, 16, 30, 16, 14, 24, 20, 14]);
+
     // ── Info-Tab ──
     addSheet('Info', ['Wochenplanung-Export', `Stand: ${dateStr}`], [
       [],
@@ -2788,6 +3034,51 @@ app.get('/api/export/wochenplanung', async (req, res) => {
     res.setHeader('Content-Disposition', `attachment; filename="Wochenplanung_${dateStr}.xlsx"`);
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.send(buf);
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ─── Cowork-Plan Export (JSON, Vorschlag für den Sonntagslauf) ──────────────
+// Kein Freigabe-Status, keine Plan-ID-Verwaltung — die Doppellauf-Sicherheit
+// kommt aus dem Abgleich gegen offene Fertigungsaufträge (buildWochenplanungData,
+// Abschnitt A). Dies ist ein VORSCHLAG: der Sonntagslauf zeigt den Inhalt David
+// zur Bestätigung, bevor etwas in MRPeasy angelegt wird (gleiche Freigabe-Regel
+// wie in allen bestehenden Tagesgeschäft-Skills).
+app.get('/api/export/cowork-plan', async (req, res) => {
+  try {
+    const days = parseInt(req.query.days) || null;
+    const data = await buildWochenplanungData(days);
+    const weekOf = new Date().toISOString().slice(0, 10);
+
+    const demontage = data.families
+      .filter(f => f.einkauf.demontageSaecke > 0)
+      .map(f => ({ sackSku: f.sack9Sku, familie: f.familyKey, saecke: f.einkauf.demontageSaecke }));
+
+    // Fertigwarendemontage (Stufe 3 der Einkaufs-Entscheidungsreihenfolge) —
+    // eigene Liste, da es eine andere Maßnahme ist als die Säcke oben
+    // (bricht eine Packungsgröße in Rohware zurück statt neuer -9-Säcke).
+    const fertigwareDemontage = data.families.flatMap(f =>
+      f.einkauf.fertigwareDemontage.map(d => ({ sku: d.sku, familie: f.familyKey, stk: d.stk, kg: d.kg })));
+
+    const einkauf = data.families
+      .filter(f => f.einkauf.stillBuySacks > 0)
+      .map(f => ({
+        rohwareNr: f.rohwareNr, familie: f.familyKey,
+        saecke: f.einkauf.stillBuySacks, kg: f.einkauf.stillToBuyKg,
+        dringend: f.einkauf.rohwareUrgent,
+      }));
+
+    res.json({
+      weekOf,
+      hinweis: 'Vorschlag zur Freigabe — vor dem Anlegen in MRPeasy David zeigen.',
+      produktionsbacklog: data.produktionsbacklog,
+      demontage,
+      fertigwareDemontage,
+      teileUmbuchenNoetig: data.produktionsbacklog.length > 0 || demontage.length > 0 || fertigwareDemontage.length > 0,
+      einkauf,
+    });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: e.message });

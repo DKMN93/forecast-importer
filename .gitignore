@@ -16,6 +16,8 @@ fba-stock.json
 fba-shipments.json
 purchase-orders.json
 stock-lots.json
+production-orders.json
+stock-history.json
 
 # OS
 .DS_Store
