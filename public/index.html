@@ -1146,6 +1146,79 @@ async function downloadCoworkPlan() {
   }
 }
 
+// ─── Buchungsvorschau + kopierbare Zusammenfassung (Komfortfunktionen) ─────────
+// Dieselbe Quelle wie der JSON-Download (/export/cowork-plan) — reine Vorschau,
+// keine Buchung in MRPeasy, siehe hinweis-Feld im JSON selbst.
+let lastCoworkPlan = null;
+
+async function toggleBuchungsvorschau() {
+  const el = document.getElementById('buchungsvorschau');
+  if (el.classList.contains('open')) { el.classList.remove('open'); el.innerHTML = ''; return; }
+  el.classList.add('open');
+  el.innerHTML = '<div class="loading-overlay"><div class="spinner"></div>Lade Buchungsvorschau…</div>';
+  try {
+    lastCoworkPlan = await api('/export/cowork-plan?days=' + getPeriodDays());
+    renderBuchungsvorschau(lastCoworkPlan);
+  } catch (e) {
+    el.innerHTML = '<div style="padding:20px;color:var(--danger)">Fehler: ' + e.message + '</div>';
+  }
+}
+
+function renderBuchungsvorschau(plan) {
+  const fmt = v => Number(v || 0).toLocaleString('de');
+  const neuFA         = plan.produktionsbacklog.filter(b => b.neuAnzulegenStk > 0);
+  const bestehendeFA  = plan.produktionsbacklog.filter(b => b.bereitsOffenStk > 0);
+  const neuFaStk      = neuFA.reduce((s, b) => s + b.neuAnzulegenStk, 0);
+  const gebinde       = plan.einkauf.reduce((s, e) => s + (e.saecke || 0), 0);
+  const sackDemontage = plan.demontage.reduce((s, d) => s + d.saecke, 0);
+  const fwDemontage   = plan.fertigwareDemontage.reduce((s, d) => s + d.stk, 0);
+  const fbaSofort     = plan.fbaSendeplan.reduce((s, f) => s + f.sofortStk, 0);
+  const fbaNachProd   = plan.fbaSendeplan.reduce((s, f) => s + f.nachProduktionStk, 0);
+
+  document.getElementById('buchungsvorschau').innerHTML = `
+    <div class="table-box" style="margin-top:16px">
+      <div class="table-box-header">
+        <h3>Buchungsvorschau — ${plan.planId}</h3>
+        <button class="btn-ghost btn-sm" onclick="copyWochenZusammenfassung()">📋 Zusammenfassung kopieren</button>
+      </div>
+      <div class="kpi-row" style="padding:16px 20px;margin:0">
+        <div class="kpi"><div class="k-label">Neue Fertigungsaufträge</div><div class="k-val">${neuFA.length}</div><div class="k-sub">${fmt(neuFaStk)} Stk.</div></div>
+        <div class="kpi"><div class="k-label">Bestehende FA</div><div class="k-val">${bestehendeFA.length}</div><div class="k-sub">unverändert, nicht neu anlegen</div></div>
+        <div class="kpi"><div class="k-label">Einkauf</div><div class="k-val">${fmt(gebinde)}</div><div class="k-sub">Gebinde</div></div>
+        <div class="kpi"><div class="k-label">Sack-Demontage</div><div class="k-val">${fmt(sackDemontage)}</div><div class="k-sub">Säcke</div></div>
+        <div class="kpi"><div class="k-label">Fertigwarendemontage</div><div class="k-val">${fmt(fwDemontage)}</div><div class="k-sub">Stk.</div></div>
+        <div class="kpi"><div class="k-label">FBA sofort</div><div class="k-val">${fmt(fbaSofort)}</div><div class="k-sub">Stk. versandfertig</div></div>
+        <div class="kpi"><div class="k-label">FBA nach Produktion</div><div class="k-val">${fmt(fbaNachProd)}</div><div class="k-sub">Stk.</div></div>
+      </div>
+      <div style="padding:0 20px 16px;font-size:0.78rem;color:var(--muted)">Reine Kontrollansicht vor dem Cowork-Export — es wird dabei nichts in MRPeasy gebucht.</div>
+    </div>`;
+}
+
+function copyWochenZusammenfassung() {
+  const plan = lastCoworkPlan;
+  if (!plan) { toast('Bitte zuerst die Buchungsvorschau öffnen', 'err'); return; }
+  const neuFaStk      = plan.produktionsbacklog.filter(b => b.neuAnzulegenStk > 0).reduce((s, b) => s + b.neuAnzulegenStk, 0);
+  const backlogCount  = plan.produktionsbacklog.length;
+  const gebinde       = plan.einkauf.reduce((s, e) => s + (e.saecke || 0), 0);
+  const familienCount = new Set(plan.einkauf.map(e => e.familie)).size;
+  const fbaSofort     = plan.fbaSendeplan.reduce((s, f) => s + f.sofortStk, 0);
+  const fbaNachProd   = plan.fbaSendeplan.reduce((s, f) => s + f.nachProduktionStk, 0);
+  const sackDemontage = plan.demontage.reduce((s, d) => s + d.saecke, 0);
+  const prio1Count    = plan.produktionsbacklog.filter(b => b.prioritaet === 1).length;
+
+  const text = `Wochenplanung ${plan.planId} (${plan.weekOf})
+Produktion: ${backlogCount} Positionen / ${neuFaStk} Stk. neu anzulegen
+Einkauf: ${familienCount} Rohstoffe / ${gebinde} Gebinde
+FBA: ${fbaSofort} Stk. sofort, ${fbaNachProd} Stk. nach Produktion
+Demontage: ${sackDemontage} Rohstoffsäcke
+Kritische Bedarfe: ${prio1Count}`;
+
+  navigator.clipboard.writeText(text).then(
+    () => toast('Wochenzusammenfassung kopiert ✓'),
+    () => toast('Kopieren nicht möglich — Zwischenablage blockiert', 'err')
+  );
+}
+
 // ─── Excel Download ───────────────────────────────────────────────────────────
 async function downloadExcel() {
   toast('Excel wird erstellt… bitte warten', 'ok');
@@ -2274,10 +2347,12 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
       <span>Artikel: <strong>${fmtDate(d.updatedAt.articles)}</strong></span>
       <span>Lager: <strong>${fmtDate(d.updatedAt.main)}</strong></span>
       <span>FBA: <strong>${fmtDate(d.updatedAt.fba)}</strong></span>
-      <button class="btn-ghost btn-sm" onclick="downloadWochenplanung()" style="margin-left:auto">⬇ Excel (Kontrolle)</button>
+      <button class="btn-ghost btn-sm" onclick="toggleBuchungsvorschau()" style="margin-left:auto">👁 Buchungsvorschau</button>
+      <button class="btn-ghost btn-sm" onclick="downloadWochenplanung()">⬇ Excel (Kontrolle)</button>
       <button class="btn-ghost btn-sm" onclick="downloadCoworkPlan()">⬇ Cowork-Plan (JSON)</button>
       <button class="btn-ghost btn-sm" onclick="loadWochenplanung()">↻ Aktualisieren</button>
-    </div>`;
+    </div>
+    <div id="buchungsvorschau"></div>`;
 
   const s = d.summary;
 
