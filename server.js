@@ -2423,6 +2423,14 @@ async function buildPlcData() {
     }
 
     const tageSeitErstverkauf = Math.round((now - s.firstSale) / 86400000);
+    // "istLaunch" heißt nur: kein sichtbarer Verkauf in den letzten
+    // PLC_HISTORY_DAYS (400) Tagen VOR diesem ersten Treffer — das ist ein
+    // Proxy, kein belegtes Launchdatum (David-Vorgabe 28.11.2026). Ein
+    // Artikel, der vor über 400 Tagen zuletzt verkauft wurde und jetzt
+    // wieder anläuft, sieht aus denselben Daten identisch aus wie ein
+    // echtes Neuprodukt — beide werden hier bewusst gleich behandelt (erst
+    // beobachten, keine Empfehlung), nie fälschlich als "alter Langsamdreher"
+    // eingestuft, aber auch nicht automatisch als sicher neu verkauft.
     const istLaunch = tageSeitErstverkauf < PLC_LAUNCH_MAX_TAGE;
     const vPW7  = +(s.qty7  / 1        ).toFixed(1);
     const vPW30 = +(s.qty30 / (30 / 7) ).toFixed(1);
@@ -2434,7 +2442,7 @@ async function buildPlcData() {
     let empfohleneStrategie, status;
     if (istLaunch) {
       status = 'launch';
-      empfohleneStrategie = 'noch beobachten (Launch-Phase, Daten zu jung für eine Empfehlung)';
+      empfohleneStrategie = 'noch beobachten (keine Verkäufe vor mehr als ' + PLC_LAUNCH_MAX_TAGE + ' Tagen sichtbar — echtes Neuprodukt oder lange Verkaufspause, Daten zu dünn für eine Empfehlung)';
     } else {
       status = 'etabliert';
       if (vPW30 >= minVelocityForStock && vPW90 >= minVelocityForStock) empfohleneStrategie = 'lagerartikel';
@@ -3341,7 +3349,13 @@ async function buildWochenplanungData(reqDays) {
       const eimerZielKg  = adHocVerbrauchProWoche * anbruchTargetWeeksFor(rohInfo.rohwareNr);
       const eimerBestandKg = partialRawKg;
       const eimerLueckeKg  = Math.max(0, eimerZielKg - eimerBestandKg - Math.min(incomingKg, eimerZielKg));
-      const eimerSackOeffnen = sackKg > 0 && eimerLueckeKg > 0.2 * sackKg;
+      // Die 20%-Schwelle gilt nur für den rein theoretischen Ad-hoc-Puffer —
+      // sie darf nie einen konkreten Kundenauftrag verzögern (David-Vorgabe
+      // 28.11.2026). Ein Kundenauftrag läuft ohnehin schon über den
+      // Produktionsbacklog/Einkauf (backlogRelevant, kein 20%-Gate dort) und
+      // zieht hier zusätzlich zur Sicherheit die Schwelle ganz heran.
+      const hatKonkreteKundenauftraege = fbmProduction.some(p => p.hatKundenauftrag);
+      const eimerSackOeffnen = sackKg > 0 && (eimerLueckeKg > 0.2 * sackKg || (hatKonkreteKundenauftraege && eimerLueckeKg > 0));
 
       families.push({
         familyKey:   prefix,
