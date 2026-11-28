@@ -2668,11 +2668,13 @@ async function buildWochenplanungData(reqDays) {
     const lotsBySku    = loadStockLots().lots || {};
     const moOpen       = loadProductionOrders().open || {};
     const skuTargets   = loadSkuTargets();
-    // Individuelle Zielreichweite je SKU (Tage) überschreibt den globalen
-    // fbmTargetDays-Wert für Ausnahmen — gesetzt über POST /api/sku-targets
-    // mit field "targetDays". Ohne Eintrag gilt der globale Wert unverändert.
+    // Individuelle Zielreichweite je SKU/Artikelnr. (Tage) — gesetzt über
+    // POST /api/sku-targets mit field "targetDays", dieselbe Datei/Mechanik
+    // für Fertigware UND A-Rohware (keine zweite Stammdatenpflege). Ohne
+    // Eintrag gilt der jeweilige globale Wert unverändert.
+    const targetDaysOverrideFor = sku => (skuTargets[sku] && skuTargets[sku].targetDays) || null;
     const targetWeeksFor = sku => {
-      const overrideDays = skuTargets[sku] && skuTargets[sku].targetDays;
+      const overrideDays = targetDaysOverrideFor(sku);
       return overrideDays ? overrideDays / 7 : targetWeeks;
     };
     const today        = new Date(); today.setHours(0, 0, 0, 0);
@@ -3057,8 +3059,12 @@ async function buildWochenplanungData(reqDays) {
       // Effektive Ziel-Reichweite: der globale Default (Lead Time + Slotting +
       // Produktion + Puffer) gilt nur als Untergrenze — hat die Rohware-
       // Artikelnummer eine gepflegte, längere Lieferzeit, zählt die (plus
-      // kleiner Produktions-/Slotting-Puffer von 5 Tagen).
-      const effektiveRohwareTargetDays = Math.max(
+      // kleiner Produktions-/Slotting-Puffer von 5 Tagen). Eine explizite
+      // individuelle Ausnahme (sku-targets.json, Feld targetDays auf der
+      // Rohware-Artikelnr.) geht beiden vor — für echte Ausnahmefälle, nicht
+      // nur Lieferzeit-getriebene Verlängerung.
+      const rohwareOverrideDays = targetDaysOverrideFor(rohInfo.rohwareNr);
+      const effektiveRohwareTargetDays = rohwareOverrideDays || Math.max(
         rohwareTargetDays,
         rawArt && rawArt.leadTimeDays > 0 ? rawArt.leadTimeDays + 5 : 0
       );
