@@ -170,7 +170,7 @@ app.get('/api/config', (req, res) => {
     lieferzeitWochen:  cfg.lieferzeitWochen || 2,
     // Lager-Zielreichweiten (Tage)
     rohwareTargetDays: cfg.rohwareTargetDays || 28,
-    fbmTargetDays:     cfg.fbmTargetDays     || 30,
+    fbmTargetDays:     cfg.fbmTargetDays     || 14,
     fbaTargetDays:     cfg.fbaTargetDays     || 35,
     minVelocityForStock: cfg.minVelocityForStock || 10,
     adHocMaxVelocity:  cfg.adHocMaxVelocity  || 5,
@@ -2416,7 +2416,7 @@ app.get('/api/lagerbestand', async (req, res) => {
     const cfg       = loadConfig();
     const days      = parseInt(req.query.days) || cfg.forecastDays || 90;
     const weeks     = days / 7;
-    const fbmTargetDays    = cfg.fbmTargetDays  || 30;
+    const fbmTargetDays    = cfg.fbmTargetDays  || 14;
     const fbaTargetDays    = cfg.fbaTargetDays  || 35;
     const FBM_TARGET_WEEKS = fbmTargetDays / 7;
     const FBA_TARGET_WEEKS = fbaTargetDays / 7;
@@ -2599,7 +2599,7 @@ async function buildWochenplanungData(reqDays) {
     const cfg               = loadConfig();
     const days              = reqDays || cfg.forecastDays || 90;
     const weeks             = days / 7;
-    const fbmTargetDays     = cfg.fbmTargetDays     || 30;
+    const fbmTargetDays     = cfg.fbmTargetDays     || 14;
     const rohwareTargetDays = cfg.rohwareTargetDays || 28;
     const fbaTargetDays     = cfg.fbaTargetDays     || 35;
     const minVelocityForStock = cfg.minVelocityForStock || 10;
@@ -2620,6 +2620,14 @@ async function buildWochenplanungData(reqDays) {
     const poIncoming   = poData.incoming || {};
     const lotsBySku    = loadStockLots().lots || {};
     const moOpen       = loadProductionOrders().open || {};
+    const skuTargets   = loadSkuTargets();
+    // Individuelle Zielreichweite je SKU (Tage) überschreibt den globalen
+    // fbmTargetDays-Wert für Ausnahmen — gesetzt über POST /api/sku-targets
+    // mit field "targetDays". Ohne Eintrag gilt der globale Wert unverändert.
+    const targetWeeksFor = sku => {
+      const overrideDays = skuTargets[sku] && skuTargets[sku].targetDays;
+      return overrideDays ? overrideDays / 7 : targetWeeks;
+    };
     const today        = new Date(); today.setHours(0, 0, 0, 0);
     // Offene MOs mit Kundenauftrags-Bezug NICHT zusätzlich von rawNeed abziehen:
     // die zugehörige Menge hat "Verfügbar" (current) bereits beim Buchen des
@@ -2715,7 +2723,7 @@ async function buildWochenplanungData(reqDays) {
       const bundleUnits9 = Object.values(sd9.bundles).reduce((s, b) => s + b.baseUnits, 0);
       const totalUnits9  = sd9.direct + bundleUnits9;
       const velocityPW9  = weeks > 0 ? totalUnits9 / weeks : 0;
-      const targetStk9   = Math.ceil(velocityPW9 * targetWeeks);
+      const targetStk9   = Math.ceil(velocityPW9 * targetWeeksFor(sack9Sku));
       const pool9StkEquiv = pool9Stk + fullWeightUnits;
       const rawNeed9      = Math.max(0, targetStk9 - pool9StkEquiv);
       const direct9Kg      = rawNeed9 * sackKg;
@@ -2752,7 +2760,7 @@ async function buildWochenplanungData(reqDays) {
         const bundleUnits = Object.values(sd.bundles).reduce((s, b) => s + b.baseUnits, 0);
         const totalUnits  = sd.direct + bundleUnits;
         const velocityPW  = weeks > 0 ? totalUnits / weeks : 0;
-        const targetStk   = Math.ceil(velocityPW * targetWeeks);
+        const targetStk   = Math.ceil(velocityPW * targetWeeksFor(sku));
         const current     = mainAvailOf(sku);
         // Bereits offene, noch nicht fertige MOs ohne Kundenauftrags-Bezug
         // (reine Lagerauffüllung aus einem früheren Wochenlauf) decken einen
@@ -3108,7 +3116,7 @@ async function buildWochenplanungData(reqDays) {
         if (!istSchnelldreher && !p.hatKundenauftrag) continue;
         if (!hatNeuenBedarf && !p.hatKundenauftrag) continue;
 
-        const kritischeReichweite = p.reichweiteWochen !== null && p.reichweiteWochen < targetWeeks;
+        const kritischeReichweite = p.reichweiteWochen !== null && p.reichweiteWochen < targetWeeksFor(p.sku);
         const prioritaet = p.hatKundenauftrag ? 1 : (istSchnelldreher && kritischeReichweite) ? 2 : 4;
 
         // bereitsOffenStk/offeneMoNummern = schon als MO angelegt — NICHT
