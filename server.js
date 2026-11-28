@@ -3262,6 +3262,29 @@ async function buildWochenplanungData(reqDays) {
     }));
     produktionsbacklogMerged.sort((a, b) => (a.prioritaet - b.prioritaet) || a.familyKey.localeCompare(b.familyKey));
 
+    // ─── Lieferfähigkeit Sortiment (Abschnitt 4B, David-Vorgabe 28.11.2026) ──
+    // Allgemeine Sortiments-Ausnahmeliste, nicht pro Kundenauftrag: eine
+    // Rohware-Familie gilt als potenziell nicht lieferbar, wenn der Pool
+    // komplett leer ist (poolEmpty) UND kein rechtzeitiger Einkauf im Zulauf
+    // ist (kein Zulauf ODER der erwartete Zulauf ist selbst schon überfällig)
+    // — exakt Davids Taurin-Beispiel. Ad-hoc-Produktion und Fertigwarenbestand
+    // 0 sind ausdrücklich KEIN Grund für sich (siehe `produktionsbacklog` für
+    // die normale, planmäßige Produktion). Bewusst keine ATP-Engine: reine
+    // Ausnahmeliste aus bereits vorhandenen Pool-/Zulauf-Daten.
+    const lieferfaehigkeitSortiment = families
+      .filter(f => f.einkauf.poolEmpty && (f.einkauf.incomingKg <= 0 || f.einkauf.hasOverdue))
+      .map(f => ({
+        familyKey:   f.familyKey,
+        rohwareName: f.rohwareName,
+        grund:       f.einkauf.hasOverdue
+          ? 'Rohware-Pool leer, erwarteter Einkauf bereits überfällig'
+          : 'Rohware-Pool leer, kein Einkauf im Zulauf',
+        betroffeneSkus: [...new Set([
+          ...f.fbmProduction.map(p => p.sku),
+          ...f.fbaAll.map(x => x.skuBase),
+        ])],
+      }));
+
     // Summary
     const summary = {
       zuVersenden:       families.reduce((s, f) => s + f.fbaAll.reduce((ss, x) => ss + x.sendNow, 0), 0),
@@ -3281,6 +3304,7 @@ async function buildWochenplanungData(reqDays) {
       rohwareDringend:   families.filter(f => f.einkauf.rohwareUrgent).length,
       rohwarePoolLeer:   families.filter(f => f.einkauf.poolEmpty).length,
       fbaDringend:       families.reduce((s, f) => s + f.fbaAll.filter(x => x.urgent).length, 0),
+      sortimentGefaehrdet: lieferfaehigkeitSortiment.length,
     };
 
     return {
@@ -3292,6 +3316,7 @@ async function buildWochenplanungData(reqDays) {
       },
       families,
       produktionsbacklog: produktionsbacklogMerged,
+      lieferfaehigkeitSortiment,
       summary,
     };
 }
@@ -3501,6 +3526,10 @@ app.get('/api/export/cowork-plan', async (req, res) => {
       geschuetzterBestandStk: +(p.velocityPW * FW_DEMONTAGE_SCHUTZ_WOCHEN).toFixed(1),
     })));
 
+    const lieferfaehigkeitSortiment = data.lieferfaehigkeitSortiment.map(l => ({
+      id: `${planId}-LF-${l.familyKey}`, ...l,
+    }));
+
     res.json({
       planId,
       weekOf,
@@ -3512,6 +3541,7 @@ app.get('/api/export/cowork-plan', async (req, res) => {
       fertigwareDemontage,
       teileUmbuchenNoetig: produktionsbacklog.length > 0 || demontage.length > 0 || fertigwareDemontage.length > 0,
       einkauf,
+      lieferfaehigkeitSortiment,
     });
   } catch (e) {
     console.error(e);
