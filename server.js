@@ -170,6 +170,7 @@ app.get('/api/config', (req, res) => {
     lieferzeitWochen:  cfg.lieferzeitWochen || 2,
     // Lager-Zielreichweiten (Tage)
     rohwareTargetDays: cfg.rohwareTargetDays || 28,
+    anbruchTargetDays: cfg.anbruchTargetDays || 14,
     fbmTargetDays:     cfg.fbmTargetDays     || 14,
     fbaTargetDays:     cfg.fbaTargetDays     || 35,
     minVelocityForStock: cfg.minVelocityForStock || 10,
@@ -183,7 +184,7 @@ app.post('/api/config', (req, res) => {
   const cfg = loadConfig();
   const { shopifyDomain, shopifyToken, shopifyClientId, shopifyClientSecret,
           targetMonths, forecastDays, lieferzeitWochen,
-          rohwareTargetDays, fbmTargetDays, fbaTargetDays, minVelocityForStock, adHocMaxVelocity } = req.body;
+          rohwareTargetDays, anbruchTargetDays, fbmTargetDays, fbaTargetDays, minVelocityForStock, adHocMaxVelocity } = req.body;
 
   if (shopifyDomain)       cfg.shopifyDomain       = shopifyDomain.replace(/^https?:\/\//, '').replace(/\/$/, '');
   if (shopifyClientId)     cfg.shopifyClientId     = shopifyClientId;
@@ -193,6 +194,7 @@ app.post('/api/config', (req, res) => {
   if (forecastDays)        cfg.forecastDays        = parseInt(forecastDays);
   if (lieferzeitWochen)    cfg.lieferzeitWochen    = parseFloat(lieferzeitWochen);
   if (rohwareTargetDays)   cfg.rohwareTargetDays   = parseInt(rohwareTargetDays);
+  if (anbruchTargetDays)   cfg.anbruchTargetDays   = parseInt(anbruchTargetDays);
   if (fbmTargetDays)       cfg.fbmTargetDays       = parseInt(fbmTargetDays);
   if (fbaTargetDays)       cfg.fbaTargetDays       = parseInt(fbaTargetDays);
   if (minVelocityForStock !== undefined && minVelocityForStock !== '') cfg.minVelocityForStock = parseFloat(minVelocityForStock);
@@ -2648,10 +2650,17 @@ async function buildWochenplanungData(reqDays) {
     const weeks             = days / 7;
     const fbmTargetDays     = cfg.fbmTargetDays     || 14;
     const rohwareTargetDays = cfg.rohwareTargetDays || 28;
+    // Anbruch-Zielreichweite (Eimer + zugehöriger offener Nachfüllsack, ein
+    // gemeinsamer logischer Bestand — David-Vorgabe 28.11.2026) ist bewusst
+    // ein EIGENER Wert, unabhängig von fbmTargetDays (Fertigware-Lagerreich-
+    // weite) — auch wenn beide zufällig denselben Default (14 Tage) haben.
+    // Eine Änderung des einen Werts darf den anderen nie mitziehen.
+    const anbruchTargetDays = cfg.anbruchTargetDays || 14;
     const fbaTargetDays     = cfg.fbaTargetDays     || 35;
     const minVelocityForStock = cfg.minVelocityForStock || 10;
     const adHocMaxVelocity  = cfg.adHocMaxVelocity  || 5;
-    const targetWeeks       = fbmTargetDays / 7;
+    const targetWeeks        = fbmTargetDays / 7;
+    const anbruchTargetWeeks = anbruchTargetDays / 7;
 
     const artData      = loadArticles();
     const artItems     = artData.items || {};
@@ -2673,6 +2682,16 @@ async function buildWochenplanungData(reqDays) {
     // für Fertigware UND A-Rohware (keine zweite Stammdatenpflege). Ohne
     // Eintrag gilt der jeweilige globale Wert unverändert.
     const targetDaysOverrideFor = sku => (skuTargets[sku] && skuTargets[sku].targetDays) || null;
+    // Anbruch-Zielreichweite ist ein EIGENES Feld (anbruchTargetDays),
+    // bewusst unter derselben A-Artikelnummer (rohwareNr) wie die Rohware-
+    // Gesamtreichweite (targetDays) — David-Vorgabe 28.11.2026: beide
+    // Zielwerte betreffen dieselbe Artikelnummer, müssen aber unabhängig
+    // voneinander überschreibbar sein.
+    const anbruchTargetDaysOverrideFor = rohwareNr => (skuTargets[rohwareNr] && skuTargets[rohwareNr].anbruchTargetDays) || null;
+    const anbruchTargetWeeksFor = rohwareNr => {
+      const overrideDays = anbruchTargetDaysOverrideFor(rohwareNr);
+      return overrideDays ? overrideDays / 7 : anbruchTargetWeeks;
+    };
     const targetWeeksFor = sku => {
       const overrideDays = targetDaysOverrideFor(sku);
       return overrideDays ? overrideDays / 7 : targetWeeks;
@@ -2777,7 +2796,7 @@ async function buildWochenplanungData(reqDays) {
       const bundleUnits9 = Object.values(sd9.bundles).reduce((s, b) => s + b.baseUnits, 0);
       const totalUnits9  = sd9.direct + bundleUnits9;
       const velocityPW9  = weeks > 0 ? totalUnits9 / weeks : 0;
-      const targetStk9   = Math.ceil(velocityPW9 * targetWeeksFor(sack9Sku));
+      const targetStk9   = Math.ceil(velocityPW9 * anbruchTargetWeeksFor(rohInfo.rohwareNr));
       const pool9StkEquiv = pool9Stk + fullWeightUnits;
       const rawNeed9      = Math.max(0, targetStk9 - pool9StkEquiv);
       const direct9Kg      = rawNeed9 * sackKg;
@@ -2983,6 +3002,26 @@ async function buildWochenplanungData(reqDays) {
       fwDemontageCutoff.setDate(fwDemontageCutoff.getDate() + MHD_EXTEND_MONTHS * 30.44);
       const fbaSendNowBySku = {};
       for (const x of fbaResults) fbaSendNowBySku[x.skuBase] = x.sendNow;
+
+      // FBM-Produktionsbedarf gegen den FBA-Versand dieser Woche nachkorrigieren
+      // (David-Vorgabe 28.11.2026): Die FBM-Schleife oben lief VOR der FBA-
+      // Schleife und kannte "sendNow" noch nicht — ohne diese Korrektur könnte
+      // derselbe physische Bestand gleichzeitig als "deckt den FBM-Bedarf" UND
+      // als "geht an FBA" ausgewiesen werden. Nur `current` selbst bleibt die
+      // rohe Schnappschuss-Zahl (die braucht z.B. die Fertigwarendemontage
+      // weiter oben unverändert für ihre eigene, bereits korrekte Subtraktion)
+      // — rawNeed/prodNeed/Füllstunden/Reichweite werden auf den tatsächlich
+      // für FBM verbleibenden Bestand umgerechnet.
+      for (const p of fbmProduction) {
+        const fbaReserviert = fbaSendNowBySku[p.sku] || 0;
+        if (fbaReserviert <= 0) continue;
+        const currentAfterFba = Math.max(0, p.current - fbaReserviert);
+        p.currentAfterFba = currentAfterFba;
+        p.rawNeed = Math.ceil(Math.max(0, p.target - currentAfterFba - p.moOpenQtyGeneral));
+        p.prodNeed = p.rawNeed;
+        p.fuellstunden = p.fuellrateProStunde > 0 ? +(p.rawNeed / p.fuellrateProStunde).toFixed(2) : null;
+        p.reichweiteWochen = p.velocityPW > 0 ? +(currentAfterFba / p.velocityPW).toFixed(1) : null;
+      }
 
       // Nur der POTENZIELLE Überbestand (ganze Beutel, abgerundet — ein
       // angebrochener Beutel ist kein ausführbarer Arbeitsauftrag). Ob und wie
@@ -3264,26 +3303,45 @@ async function buildWochenplanungData(reqDays) {
 
     // ─── Lieferfähigkeit Sortiment (Abschnitt 4B, David-Vorgabe 28.11.2026) ──
     // Allgemeine Sortiments-Ausnahmeliste, nicht pro Kundenauftrag: eine
-    // Rohware-Familie gilt als potenziell nicht lieferbar, wenn der Pool
-    // komplett leer ist (poolEmpty) UND kein rechtzeitiger Einkauf im Zulauf
-    // ist (kein Zulauf ODER der erwartete Zulauf ist selbst schon überfällig)
-    // — exakt Davids Taurin-Beispiel. Ad-hoc-Produktion und Fertigwarenbestand
-    // 0 sind ausdrücklich KEIN Grund für sich (siehe `produktionsbacklog` für
-    // die normale, planmäßige Produktion). Bewusst keine ATP-Engine: reine
-    // Ausnahmeliste aus bereits vorhandenen Pool-/Zulauf-Daten.
+    // Rohware-Familie ist nur ein KANDIDAT, wenn der Pool komplett leer ist
+    // (poolEmpty) UND kein rechtzeitiger Einkauf im Zulauf ist (kein Zulauf
+    // ODER der erwartete Zulauf ist selbst schon überfällig) — Davids Taurin-
+    // Beispiel. Fehlende Rohware allein heißt aber NICHT automatisch, dass
+    // jede Packungsgröße betroffen ist (David-Vorgabe 28.11.2026): eine Größe
+    // mit genug vorhandener, MHD-gültiger Fertigware (bereits über
+    // mainAvailOf/reichweiteWochen reservierungs-/MHD-bereinigt) bleibt noch
+    // lieferbar und wird NICHT gelistet. Ohne Absatzdaten lässt sich das
+    // nicht beurteilen → separat als "nicht bewertbar" ausgewiesen statt
+    // stillschweigend auszuschließen. Bewusst keine ATP-Engine: reine
+    // Ausnahmeliste aus bereits vorhandenen Reichweiten-/Zulauf-Daten.
     const lieferfaehigkeitSortiment = families
       .filter(f => f.einkauf.poolEmpty && (f.einkauf.incomingKg <= 0 || f.einkauf.hasOverdue))
-      .map(f => ({
-        familyKey:   f.familyKey,
-        rohwareName: f.rohwareName,
-        grund:       f.einkauf.hasOverdue
-          ? 'Rohware-Pool leer, erwarteter Einkauf bereits überfällig'
-          : 'Rohware-Pool leer, kein Einkauf im Zulauf',
-        betroffeneSkus: [...new Set([
-          ...f.fbmProduction.map(p => p.sku),
-          ...f.fbaAll.map(x => x.skuBase),
-        ])],
-      }));
+      .map(f => {
+        const schwelleTage = f.einkauf.effektiveRohwareTargetDays;
+        const betroffeneSkus = [];
+        const nichtBewertbareSkus = [];
+        for (const p of f.fbmProduction) {
+          if (p.reichweiteWochen === null) { nichtBewertbareSkus.push(p.sku); continue; }
+          if (p.reichweiteWochen * 7 < schwelleTage) betroffeneSkus.push(p.sku);
+        }
+        for (const x of f.fbaAll) {
+          if (!x.fbaDaysLeft || x.fbaDaysLeft <= 0) { nichtBewertbareSkus.push(x.skuBase); continue; }
+          if (x.fbaDaysLeft < schwelleTage) betroffeneSkus.push(x.skuBase);
+        }
+        return {
+          familyKey:   f.familyKey,
+          rohwareName: f.rohwareName,
+          grund:       f.einkauf.hasOverdue
+            ? 'Rohware-Pool leer, erwarteter Einkauf bereits überfällig'
+            : 'Rohware-Pool leer, kein Einkauf im Zulauf',
+          betroffeneSkus:        [...new Set(betroffeneSkus)],
+          nichtBewertbareSkus:   [...new Set(nichtBewertbareSkus)].filter(s => !betroffeneSkus.includes(s)),
+        };
+      })
+      // Familie nur ausweisen, wenn mindestens eine Größe tatsächlich gefährdet
+      // oder nicht beurteilbar ist — sonst deckt vorhandene Fertigware die
+      // fehlende Rohware für alle Größen bereits ab.
+      .filter(f => f.betroffeneSkus.length > 0 || f.nichtBewertbareSkus.length > 0);
 
     // Summary
     const summary = {
