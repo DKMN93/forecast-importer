@@ -3251,6 +3251,15 @@ async function buildWochenplanungData(reqDays) {
       const incomingKg    = (poEntryAxy ? poEntryAxy.totalKg : 0) + (poEntry9 ? poEntry9.totalKg : 0);
       const incomingOrders = [...(poEntryAxy ? poEntryAxy.orders : []), ...(poEntry9 ? poEntry9.orders : [])];
       const hasOverdue    = !!((poEntryAxy && poEntryAxy.hasOverdue) || (poEntry9 && poEntry9.hasOverdue));
+      // Frühestes Lieferdatum unter den offenen Bestellungen — Grundlage für
+      // den Liefertermin-Check unten (David-Vorgabe 28.11.2026: eine Bestellung
+      // kann die Menge rechnerisch decken und trotzdem zu spät kommen).
+      const naechsteLieferung = incomingOrders
+        .map(o => parseDeDate(o.liefdat))
+        .filter(d => d !== null)
+        .sort((a, b) => a - b)[0] || null;
+      const tageBisNaechsterLieferung = naechsteLieferung !== null
+        ? Math.round((naechsteLieferung - today) / (1000 * 60 * 60 * 24)) : null;
       const buyKg        = Math.max(0, totalProdKg - poolKgForBuy - umpackbarKg);
       const stillToBuyKg = Math.max(0, buyKg - incomingKg);
       const buySacks     = buyKg       > 0 ? Math.ceil(buyKg       / sackKg) : 0;
@@ -3283,6 +3292,15 @@ async function buildWochenplanungData(reqDays) {
       const avgKgPerDay = days > 0 ? totalProdKg / days : 0;
       const rohwareReichweiteTage = avgKgPerDay > 0 ? +(poolKg / avgKgPerDay).toFixed(1) : null;
       const rohwareUrgent = stillBuySacks > 0 && rohwareReichweiteTage !== null && rohwareReichweiteTage < effektiveRohwareTargetDays;
+      // Liefertermin-Lücke trotz ausreichend bestellter Menge (David-Vorgabe
+      // 28.11.2026): stillBuySacks kann 0 sein, weil eine offene Bestellung
+      // die Menge rechnerisch deckt — kommt sie aber erst NACH dem Tag, an
+      // dem der Pool leer ist, entsteht trotzdem eine Produktionslücke.
+      const lieferengpassTrotzBestellung = stillBuySacks <= 0
+        && incomingKg > 0
+        && rohwareReichweiteTage !== null
+        && tageBisNaechsterLieferung !== null
+        && rohwareReichweiteTage < tageBisNaechsterLieferung;
       // Pool (lose Rohware + -9 Gebinde) ist komplett leer — unabhängig davon, ob
       // aktuell ein Produktionsbedarf berechnet wurde (der Downstream-Bestand kann
       // die Lücke gerade noch überdecken). Ohne Lagerpuffer entsteht bei der
@@ -3354,11 +3372,13 @@ async function buildWochenplanungData(reqDays) {
           incomingKg:   +incomingKg.toFixed(1),
           incomingOrders,
           hasOverdue,
+          tageBisNaechsterLieferung,
           stillToBuyKg: +stillToBuyKg.toFixed(1),
           stillBuySacks,
           rohwareReichweiteTage,
           effektiveRohwareTargetDays,
           rohwareUrgent,
+          lieferengpassTrotzBestellung,
           poolEmpty,
         },
         eimer: {
@@ -3522,7 +3542,8 @@ async function buildWochenplanungData(reqDays) {
       }));
 
     const lieferfaehigkeitSortiment = families
-      .filter(f => f.einkauf.poolEmpty && (f.einkauf.incomingKg <= 0 || f.einkauf.hasOverdue))
+      .filter(f => (f.einkauf.poolEmpty && (f.einkauf.incomingKg <= 0 || f.einkauf.hasOverdue))
+                || f.einkauf.lieferengpassTrotzBestellung)
       .map(f => {
         const schwelleTage = f.einkauf.effektiveRohwareTargetDays;
         const betroffeneSkus = [];
@@ -3535,12 +3556,15 @@ async function buildWochenplanungData(reqDays) {
           if (!x.fbaDaysLeft || x.fbaDaysLeft <= 0) { nichtBewertbareSkus.push(x.skuBase); continue; }
           if (x.fbaDaysLeft < schwelleTage) betroffeneSkus.push(x.skuBase);
         }
+        const grund = f.einkauf.lieferengpassTrotzBestellung
+          ? `Rohware reicht nur noch ${f.einkauf.rohwareReichweiteTage} Tage, nächste offene Bestellung kommt erst in ${f.einkauf.tageBisNaechsterLieferung} Tagen`
+          : f.einkauf.hasOverdue
+            ? 'Rohware-Pool leer, erwarteter Einkauf bereits überfällig'
+            : 'Rohware-Pool leer, kein Einkauf im Zulauf';
         return {
           familyKey:   f.familyKey,
           rohwareName: f.rohwareName,
-          grund:       f.einkauf.hasOverdue
-            ? 'Rohware-Pool leer, erwarteter Einkauf bereits überfällig'
-            : 'Rohware-Pool leer, kein Einkauf im Zulauf',
+          grund,
           betroffeneSkus:        [...new Set(betroffeneSkus)],
           nichtBewertbareSkus:   [...new Set(nichtBewertbareSkus)].filter(s => !betroffeneSkus.includes(s)),
         };
@@ -3567,6 +3591,7 @@ async function buildWochenplanungData(reqDays) {
       ).length,
       ueberfaelligeBestellungen: families.filter(f => f.einkauf.hasOverdue).length,
       rohwareDringend:   families.filter(f => f.einkauf.rohwareUrgent).length,
+      lieferengpassTrotzBestellung: families.filter(f => f.einkauf.lieferengpassTrotzBestellung).length,
       rohwarePoolLeer:   families.filter(f => f.einkauf.poolEmpty).length,
       fbaDringend:       families.reduce((s, f) => s + f.fbaAll.filter(x => x.urgent).length, 0),
       sortimentGefaehrdet: lieferfaehigkeitSortiment.length,
