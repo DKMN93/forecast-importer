@@ -649,6 +649,14 @@ app.post('/api/upload-stock', upload.single('file'), (req, res) => {
       // Label kommen, gibt es keine separate Zwischenlager-Stufe mehr — sollte
       // der Standort in einem Export doch nochmal auftauchen, zählt er einfach
       // als normaler Main-Bestand statt eigens behandelt zu werden.
+      // Gesperrte Ware (Standort "Quarantänelager / Sperrlage") bleibt in
+      // stock-full sichtbar (Inventur/Transparenz), fließt aber NICHT in
+      // stockMain/Planung ein (David-Vorgabe 28.11.2026: gesperrte Bestände
+      // dürfen nicht automatisch verplant/reserviert werden). Ein Sperr-
+      // Lagerort *innerhalb* von Main site (z.B. "Sperrlager Rohware") kann
+      // dieser Export nicht erkennen — dafür fehlt hier die Lagerort-Spalte;
+      // das deckt stattdessen der Chargen-Import ab (isLotBlocked).
+      if (standort.toLowerCase().includes('quarantän') || standort.toLowerCase().includes('sperr')) continue;
       if (IGNORIERTE_GRUPPEN.has(gruppe)) continue;
       if (!stockMain[sku]) stockMain[sku] = { sku, name: cols[iName] || '', unit: cols[iUnit] || 'Stk.', inStock: 0, available: 0, weightKg: weight };
       stockMain[sku].inStock   += inStock;
@@ -1758,23 +1766,42 @@ function isLotExpired(l, today) {
   return !!(exp && exp < today);
 }
 
-// Pro SKU die abgelaufene Menge aus dem Chargen-Import (stock-lots.json),
-// analog zum Stock-Import (/api/upload-stock): "Amazon FBA" wird komplett
-// ignoriert (keine Chargen-Sicht bei Amazon möglich, Sellerboard liefert
-// keine MHD-Daten), alles andere (Main site, "Transit Amazon" falls doch
-// noch im Export, Lagerorte etc.) zählt als Main-Bestand.
+// Gesperrte Charge? Erkennt sowohl den eigenen Standort "Quarantänelager /
+// Sperrlage" als auch einen Sperr-Lagerort innerhalb von Main site (z.B.
+// "Sperrlager Rohware" — reale MRPeasy-Struktur, siehe Lagerplatz-Check vom
+// 28.11.2026). Bewusst eine Teilstring-Prüfung statt fester Namensliste,
+// damit ein weiterer Sperr-/Quarantäne-Lagerort nicht im Code nachgepflegt
+// werden muss.
+function isLotBlocked(l) {
+  const where = ((l.standort || '') + ' ' + (l.lagerort || '')).toLowerCase();
+  return where.includes('sperr') || where.includes('quarantän');
+}
+
+// Pro SKU die abgelaufene UND die gesperrte Menge aus dem Chargen-Import
+// (stock-lots.json), analog zum Stock-Import (/api/upload-stock): "Amazon
+// FBA" wird komplett ignoriert (keine Chargen-Sicht bei Amazon möglich,
+// Sellerboard liefert keine MHD-Daten), alles andere (Main site, "Transit
+// Amazon" falls doch noch im Export, Lagerorte etc.) zählt als Main-Bestand.
+// Gesperrte Chargen (isLotBlocked) sind separat ausgewiesen, weil sie nicht
+// abgelaufen sein müssen (David-Vorgabe 28.11.2026: gesperrte Bestände
+// dürfen nicht automatisch reserviert/verplant werden).
 function computeExpiredStockMaps() {
   const lots  = (loadStockLots().lots) || {};
   const today = new Date(); today.setHours(0, 0, 0, 0);
   const main = {};
+  const blocked = {};
   for (const [sku, lotArr] of Object.entries(lots)) {
     for (const l of lotArr) {
-      if (!isLotExpired(l, today)) continue;
       if (l.standort === 'Amazon FBA') continue;
+      if (isLotBlocked(l) && !isLotExpired(l, today)) {
+        blocked[sku] = (blocked[sku] || 0) + (l.verfuegbar || 0);
+        continue;
+      }
+      if (!isLotExpired(l, today)) continue;
       main[sku] = (main[sku] || 0) + (l.verfuegbar || 0);
     }
   }
-  return { main };
+  return { main, blocked };
 }
 
 app.post('/api/upload-purchase-orders', upload.single('file'), (req, res) => {
@@ -2013,10 +2040,12 @@ async function buildBuybackData(reqDays, excludeFamilies) {
   const lotsFor = (sku) => (lots[sku] || []).map(l => ({ ...l, sku }));
   const actLotsFor = (sku) => lotsFor(sku).filter(l => ACT_LIEFERANT_MATCH.test(l.lieferant || ''));
 
-  // Abgelaufene Chargen sind nicht rückgabefähig — zählen nicht mehr in die
-  // Buyback-Menge (isLotExpired: gemeinsame Definition mit der Wochenplanung).
+  // Abgelaufene UND gesperrte Chargen sind nicht rückgabefähig — zählen nicht
+  // mehr in die Buyback-Menge (isLotExpired/isLotBlocked: gemeinsame
+  // Definition mit der Wochenplanung, David-Vorgabe 28.11.2026: gesperrte
+  // Ware darf nirgends automatisch verplant werden — Buyback eingeschlossen).
   const today = new Date(); today.setHours(0, 0, 0, 0);
-  const isLotValid = (l) => !isLotExpired(l, today);
+  const isLotValid = (l) => !isLotExpired(l, today) && !isLotBlocked(l);
 
   const candidates = [];
   for (const [prefix, rohInfo] of Object.entries(partsMap)) {
@@ -2658,14 +2687,18 @@ async function buildWochenplanungData(reqDays) {
     const moOpenQtyCoOf      = sku => moOrdersOf(sku).filter(o => o.co).reduce((s, o) => s + o.menge, 0);
     const moHasCoOf          = sku => moOrdersOf(sku).some(o => !!o.co);
 
-    // Abgelaufene Chargen dürfen nirgends als verfügbar gelten — weder für den
-    // Einkauf-Pool noch für Produktions-/Versand-Entscheidungen. Nur fürs
-    // Main-Lager möglich, da nur das aus dem MRPeasy-Chargen-Import
-    // (stock-lots.json) stammt; Amazon-FBA-Bestand kommt aus Sellerboard, das
-    // keine Chargen-/MHD-Daten liefert und daher hier unverändert bleibt.
-    const expiredStock = computeExpiredStockMaps();
-    const mainAvailOf   = sku => Math.max(0, ((mainItems[sku] || {}).available || 0) - (expiredStock.main[sku] || 0));
+    // Abgelaufene UND gesperrte Chargen dürfen nirgends als verfügbar gelten
+    // — weder für den Einkauf-Pool noch für Produktions-/Versand-Entschei-
+    // dungen (David-Vorgabe 28.11.2026). Nur fürs Main-Lager möglich, da nur
+    // das aus dem MRPeasy-Chargen-Import (stock-lots.json) stammt; Amazon-
+    // FBA-Bestand kommt aus Sellerboard, das keine Chargen-/MHD-/Lagerort-
+    // Daten liefert und daher hier unverändert bleibt (wird separat über die
+    // FBA-Sellerboard-Zahlen abgesichert, siehe dort).
+    const expiredStock  = computeExpiredStockMaps();
+    const mainExcludedOf = sku => (expiredStock.main[sku] || 0) + (expiredStock.blocked[sku] || 0);
+    const mainAvailOf   = sku => Math.max(0, ((mainItems[sku] || {}).available || 0) - mainExcludedOf(sku));
     const mainExpiredOf = sku => expiredStock.main[sku] || 0;
+    const mainBlockedOf = sku => expiredStock.blocked[sku] || 0;
 
     // Shopify Demand aggregieren (einmalig vor der Familienloop)
     let lineItems = [];
@@ -2714,11 +2747,12 @@ async function buildWochenplanungData(reqDays) {
       // -9-Gebinde umproduzierte Ware. Beides ist im Bestellkreislauf
       // äquivalent (Einkauf → sofortige virtuelle Umproduktion in -9), siehe
       // Planung-Endpunkt (Zeile ~1175), das hier fehlte bisher. Beide Seiten
-      // abzüglich abgelaufener Chargen — abgelaufene Ware ist nicht einsetzbar.
+      // abzüglich abgelaufener UND gesperrter Chargen — beides ist nicht einsetzbar.
       const rawArt    = artItems[rohInfo.rohwareNr];
-      const rawKg     = Math.max(0, (rawArt ? (rawArt.available || 0) : 0) - mainExpiredOf(rohInfo.rohwareNr));
+      const rawKg     = Math.max(0, (rawArt ? (rawArt.available || 0) : 0) - mainExcludedOf(rohInfo.rohwareNr));
       const poolKg    = pool9Stk * sackKg + rawKg;
       const poolExpiredKg = +(mainExpiredOf(sack9Sku) * sackKg + mainExpiredOf(rohInfo.rohwareNr)).toFixed(1);
+      const poolBlockedKg = +(mainBlockedOf(sack9Sku) * sackKg + mainBlockedOf(rohInfo.rohwareNr)).toFixed(1);
 
       // Volle, ungeöffnete Rohware-Chargen (Verfügbar == Ursprungsgewicht des
       // Großgebindes) entstehen z.B. durch eine Disassembly-Order, die einen
@@ -2727,7 +2761,7 @@ async function buildWochenplanungData(reqDays) {
       // kompletter -9-Sack — nur buchhalterisch auf der Rohware-Nummer. Zählt
       // daher für den -9-Bedarf als zusätzlicher -9-Bestand statt als
       // generische, bereits angebrochene Rohware.
-      const rawLotsValid   = (lotsBySku[rohInfo.rohwareNr] || []).filter(l => !isLotExpired(l, today));
+      const rawLotsValid   = (lotsBySku[rohInfo.rohwareNr] || []).filter(l => !isLotExpired(l, today) && !isLotBlocked(l));
       const fullWeightLots = rawLotsValid.filter(l => +((l.verfuegbar || 0).toFixed(1)) === +sackKg.toFixed(1));
       const fullWeightUnits = fullWeightLots.length;
       const fullWeightKg    = Math.min(rawKg, +fullWeightLots.reduce((s, l) => s + (l.verfuegbar || 0), 0).toFixed(2));
@@ -2811,6 +2845,7 @@ async function buildWochenplanungData(reqDays) {
           velocityPW:      +velocityPW.toFixed(2),
           current,
           expiredStk:      mainExpiredOf(sku),
+          blockedStk:      mainBlockedOf(sku),
           target:          targetStk,
           moOpenQtyGeneral: moQtyGeneral,
           moOpenQtyCo:      moQtyCo,
@@ -2905,6 +2940,7 @@ async function buildWochenplanungData(reqDays) {
           atFba,
           mainAvail,
           mainExpiredStk: mainExpiredOf(primarySku),
+          mainBlockedStk: mainBlockedOf(primarySku),
           sendableNow,
           recommendedReorder: fbaItem.recommendedReorder || 0,
           recommendedShipIn:  fbaItem.recommendedShipIn || 0,
@@ -2965,7 +3001,7 @@ async function buildWochenplanungData(reqDays) {
         const surplusStk = Math.max(0, frei - schutzStk);
         if (surplusStk <= 0) continue;
 
-        const validLots = (lotsBySku[p.sku] || []).filter(l => !isLotExpired(l, today));
+        const validLots = (lotsBySku[p.sku] || []).filter(l => !isLotExpired(l, today) && !isLotBlocked(l));
         const eligibleStk = validLots.reduce((s, l) => {
           const mhd = parseDeDate(l.verfallsdatum);
           return (mhd && mhd >= fwDemontageCutoff) ? s + (l.verfuegbar || 0) : s;
@@ -3075,6 +3111,7 @@ async function buildWochenplanungData(reqDays) {
           totalProdKg:  +totalProdKg.toFixed(1),
           poolKg:       +poolKg.toFixed(1),
           poolExpiredKg,
+          poolBlockedKg,
           // Potenziell demontierbarer Überbestand (alle Größen, die die Regeln
           // erfüllen) vs. tatsächlich vorgeschlagene Demontage (nur so viel wie
           // diese Woche gebraucht wird) — bewusst getrennt ausgewiesen.
