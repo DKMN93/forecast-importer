@@ -3289,6 +3289,22 @@ async function buildWochenplanungData(reqDays) {
       // nächsten Produktion eine Lieferzeit-Lücke, daher separat sichtbar machen.
       const poolEmpty = poolKg <= 0 && (fbmProduction.length > 0 || rawNeed9 > 0);
 
+      // ─── Eimer-Nachfüllliste (Etappe 2, David-Vorgabe 28.11.2026) ───────────
+      // Eimer + zugehöriger geöffneter Nachfüllsack = ein gemeinsamer
+      // logischer Bestand (partialRawKg deckt genau das ab: lose Rohware
+      // abzüglich voller, noch ungeöffneter -9-Chargen). Zielbestand = Ad-hoc-
+      // Verbrauchsrate (totalFbmKgTheoretisch, bereits der theoretische, nicht
+      // backlog-relevante Bedarf) × Anbruch-Zielreichweite (anbruchTargetWeeksFor,
+      // Default 14 Tage). Ein bereits erwarteter Zulauf mindert die Dringlichkeit
+      // (bis zur Höhe des Zielbestands). Unnötige Sacköffnungen vermeiden: erst
+      // ab einem spürbaren Anteil eines ganzen Sacks (>20%) tatsächlich zum
+      // Anbrechen vorschlagen, sonst reicht der Eimer noch knapp.
+      const adHocVerbrauchProWoche = weeks > 0 ? totalFbmKgTheoretisch / weeks : 0;
+      const eimerZielKg  = adHocVerbrauchProWoche * anbruchTargetWeeksFor(rohInfo.rohwareNr);
+      const eimerBestandKg = partialRawKg;
+      const eimerLueckeKg  = Math.max(0, eimerZielKg - eimerBestandKg - Math.min(incomingKg, eimerZielKg));
+      const eimerSackOeffnen = sackKg > 0 && eimerLueckeKg > 0.2 * sackKg;
+
       families.push({
         familyKey:   prefix,
         rohwareNr:   rohInfo.rohwareNr,
@@ -3344,6 +3360,13 @@ async function buildWochenplanungData(reqDays) {
           effektiveRohwareTargetDays,
           rohwareUrgent,
           poolEmpty,
+        },
+        eimer: {
+          adHocVerbrauchProWocheKg: +adHocVerbrauchProWoche.toFixed(2),
+          zielKg:    +eimerZielKg.toFixed(1),
+          bestandKg: +eimerBestandKg.toFixed(1),
+          lueckeKg:  +eimerLueckeKg.toFixed(1),
+          sackOeffnen: eimerSackOeffnen,
         },
       });
     }
@@ -3482,6 +3505,22 @@ async function buildWochenplanungData(reqDays) {
     // nicht beurteilen → separat als "nicht bewertbar" ausgewiesen statt
     // stillschweigend auszuschließen. Bewusst keine ATP-Engine: reine
     // Ausnahmeliste aus bereits vorhandenen Reichweiten-/Zulauf-Daten.
+    // ─── Eimer-Nachfüllliste (Etappe 2, David-Vorgabe 28.11.2026) ─────────────
+    // Wöchentliche Arbeitsliste fürs Lager: welche Eimer diese Woche aus dem
+    // zugehörigen Nachfüllsack aufgefüllt werden sollten. Sonntag planen
+    // (dieser Lauf), Dienstag auffüllen, Donnerstag bei Bedarf nachlegen —
+    // Zeitpunkte sind Sache des Ablaufs/der Skills, hier nur die Mengen.
+    const eimerNachfuellliste = families
+      .filter(f => f.eimer.sackOeffnen)
+      .map(f => ({
+        familyKey: f.familyKey,
+        rohwareName: f.rohwareName,
+        sackSku: f.sack9Sku,
+        eimerBestandKg: f.eimer.bestandKg,
+        zielKg: f.eimer.zielKg,
+        lueckeKg: f.eimer.lueckeKg,
+      }));
+
     const lieferfaehigkeitSortiment = families
       .filter(f => f.einkauf.poolEmpty && (f.einkauf.incomingKg <= 0 || f.einkauf.hasOverdue))
       .map(f => {
@@ -3543,6 +3582,7 @@ async function buildWochenplanungData(reqDays) {
       families,
       produktionsbacklog: produktionsbacklogMerged,
       lieferfaehigkeitSortiment,
+      eimerNachfuellliste,
       summary,
     };
 }
@@ -3755,6 +3795,9 @@ app.get('/api/export/cowork-plan', async (req, res) => {
     const lieferfaehigkeitSortiment = data.lieferfaehigkeitSortiment.map(l => ({
       id: `${planId}-LF-${l.familyKey}`, ...l,
     }));
+    const eimerNachfuellliste = data.eimerNachfuellliste.map(e => ({
+      id: `${planId}-EIMER-${e.familyKey}`, ...e,
+    }));
 
     res.json({
       planId,
@@ -3768,6 +3811,7 @@ app.get('/api/export/cowork-plan', async (req, res) => {
       teileUmbuchenNoetig: produktionsbacklog.length > 0 || demontage.length > 0 || fertigwareDemontage.length > 0,
       einkauf,
       lieferfaehigkeitSortiment,
+      eimerNachfuellliste,
     });
   } catch (e) {
     console.error(e);
