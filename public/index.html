@@ -1259,19 +1259,31 @@ function connectShopify() {
 }
 
 // ─── Dashboard ────────────────────────────────────────────────────────────────
+let dashboardWp = null, dashboardSync = null, dashboardBuyback = null, dashboardMhd = null, dashboardAbschreiben = null;
+// PLC bewusst NICHT hier mitladen (braucht ~20-30s Shopify-Historie) — die
+// Kachel zeigt "nicht geladen" statt einer falschen 0 und lädt erst auf Klick
+// (Davids Vorgabe 28.11.2026: Lazy-Load darf nie als Nullbedarf erscheinen).
+let dashboardPlc = null; // null = nicht geladen, 'loading', oder das Ergebnisobjekt
+
 async function loadDashboard() {
   document.getElementById('dashboardContent').innerHTML = '<div class="loading-overlay"><div class="spinner"></div>Lade Verkaufsdaten…</div>';
   try {
     // Cockpit-Kennzahlen kommen bewusst aus derselben Quelle wie der Wochenplan
     // (/wochenplanung) statt aus einer eigenen Dashboard-Formel — Single Source
     // of Truth (Davids Briefing Abschnitt 15). /dashboard liefert nur noch die
-    // rein historische Absatzstatistik darunter.
-    const [dash, wp, sync] = await Promise.all([
+    // rein historische Absatzstatistik darunter. Buyback/MHD/Abschreiben sind
+    // dieselben Endpunkte wie im Wochenplan-Tab "Bestandsmaßnahmen" — keine
+    // zweite Berechnung, nur ein zweiter Abruf derselben, günstigen Routen.
+    const [dash, wp, sync, buyback, mhd, abschreiben] = await Promise.all([
       api('/dashboard?days=' + getPeriodDays()),
       api('/wochenplanung?days=' + getPeriodDays()).catch(() => null),
       api('/sync-status').catch(() => null),
+      api('/buyback?days=' + getPeriodDays()).catch(() => null),
+      api('/mhd-extend').catch(() => null),
+      api('/abschreiben').catch(() => null),
     ]);
     dashData = dash;
+    dashboardWp = wp; dashboardSync = sync; dashboardBuyback = buyback; dashboardMhd = mhd; dashboardAbschreiben = abschreiben;
     renderDashboard(dash, wp, sync);
     document.getElementById('topbarMeta').textContent = new Date().toLocaleString('de-DE');
   } catch (e) {
@@ -1279,71 +1291,101 @@ async function loadDashboard() {
   }
 }
 
+async function loadDashboardPlc() {
+  dashboardPlc = 'loading';
+  renderDashboard(dashData, dashboardWp, dashboardSync);
+  try {
+    dashboardPlc = await api('/plc');
+  } catch (e) {
+    dashboardPlc = { error: e.message };
+  }
+  renderDashboard(dashData, dashboardWp, dashboardSync);
+}
+
+// Gruppentitel über einer Kachel-Reihe (Davids Etappe-3-Briefing: Versorgung
+// & Produktion / Bestandsoptimierung / Ausnahmen — keine neuen Hauptmenü-
+// punkte, nur eine visuelle Gliederung derselben Übersicht).
+function cockpitGroupTitle(label) {
+  return `<div style="font-size:0.72rem;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted);margin:18px 2px 8px">${label}</div>`;
+}
+// Kachel, die explizit "keine Daten" von "kein Bedarf" unterscheidet (Davids
+// Vorgabe 28.11.2026) — val=null zeigt einen Platzhalter statt einer falschen 0.
+function cockpitTile(label, val, sub, onclick, opts = {}) {
+  const valHtml = val === null ? `<span style="color:var(--muted);font-size:1.1rem;font-weight:600">${opts.naLabel || '—'}</span>` : val;
+  const style = onclick ? ` onclick="${onclick}"` : ' style="cursor:default"';
+  return `<div class="cockpit-card"${style}>
+    <div class="cc-label">${label}</div>
+    <div class="cc-val"${val === null ? '' : ''}>${valHtml}</div>
+    <div class="cc-sub">${sub}</div>
+  </div>`;
+}
+
 function renderCockpit(wp, sync) {
   if (!wp) return '<div class="banner-outdated">⚠ Wochenplan konnte nicht geladen werden — Kennzahlen unten sind nur die historische Absatzstatistik.</div>';
   const fmt = v => Number(v).toLocaleString('de');
+  const buyback = dashboardBuyback, mhd = dashboardMhd, abschreiben = dashboardAbschreiben;
+
   const backlog     = wp.produktionsbacklog || [];
   const backlogNeu  = backlog.reduce((s, b) => s + b.neuAnzulegenStk, 0);
+  const backlogStd  = backlog.reduce((s, b) => s + (b.fuellstunden || 0), 0);
   const prio1       = backlog.filter(b => b.prioritaet === 1);
   const fbaFlat     = wp.families.flatMap(f => f.fbaAll || []);
   const fbaSofort   = fbaFlat.reduce((s, x) => s + x.sendNow, 0);
   const fbaNeu      = fbaFlat.reduce((s, x) => s + x.newProd, 0);
-  const demontageFam = wp.families.filter(f => f.einkauf.demontageSaecke > 0 || (f.einkauf.fertigwareDemontage || []).length > 0);
-  const einkaufSaecke = wp.summary.nochKaufenSaecke ?? wp.summary.zuEinkaufenSaecke;
+  const demontageSackFam = wp.families.filter(f => f.einkauf.demontageSaecke > 0);
+  const demontageSaecke  = demontageSackFam.reduce((s, f) => s + f.einkauf.demontageSaecke, 0);
+  const demontageKg      = demontageSackFam.reduce((s, f) => s + f.einkauf.demontageSaecke * f.sackKg, 0);
+  const fwDemontageFam   = wp.families.filter(f => (f.einkauf.fertigwareDemontage || []).length > 0);
+  const fwDemontagePos   = fwDemontageFam.reduce((s, f) => s + f.einkauf.fertigwareDemontage.length, 0);
+  const fwDemontageKg    = fwDemontageFam.reduce((s, f) => s + f.einkauf.fertigwareDemontage.reduce((ss,d)=>ss+d.kg,0), 0);
+  const eimerListe   = wp.eimerNachfuellliste || [];
+  const ueberbestandFam = wp.families.filter(f => (f.einkauf.fertigwareUeberbestandKg || 0) > 0);
 
-  const cards = `
+  const versorgung = `
     <div class="cockpit-row">
-      <div class="cockpit-card" onclick="jumpToWpTab('backlog')">
-        <div class="cc-label">Produktion</div>
-        <div class="cc-val">${fmt(backlogNeu)}</div>
-        <div class="cc-sub">Beutel · ${backlog.length} Backlog-Positionen</div>
-      </div>
-      <div class="cockpit-card" onclick="jumpToWpTab('einkauf')">
-        <div class="cc-label">Einkauf</div>
-        <div class="cc-val">${fmt(einkaufSaecke)}</div>
-        <div class="cc-sub">Gebinde · ${wp.summary.rohwareDringend} dringend</div>
-      </div>
-      <div class="cockpit-card" onclick="jumpToWpTab('versand')">
-        <div class="cc-label">Amazon FBA</div>
-        <div class="cc-val">${fmt(fbaSofort)}</div>
-        <div class="cc-sub">sofort versendbar · ${fmt(fbaNeu)} nach Produktion</div>
-      </div>
-      <div class="cockpit-card" onclick="jumpToWpTab('backlog')">
-        <div class="cc-label">Offene Kundenbedarfe</div>
-        <div class="cc-val">${prio1.length}</div>
-        <div class="cc-sub">Backlog-Positionen Priorität 1</div>
-      </div>
+      ${cockpitTile('Einkauf', fmt(wp.summary.nochKaufenKg ?? 0) + ' KG', `${fmt(wp.summary.nochKaufenSaecke ?? 0)} Gebinde · ${wp.summary.rohwareDringend} dringend`, "jumpToWpTab('einkauf')")}
+      ${cockpitTile('Wochenproduktion', fmt(backlogNeu) + ' Beutel', `${backlogStd.toLocaleString('de',{maximumFractionDigits:1})} Füllstunden`, "jumpToWpTab('backlog')")}
+      ${cockpitTile('Säcke öffnen', demontageSaecke > 0 ? fmt(demontageSaecke) + ' Gebinde' : null, demontageSaecke > 0 ? fmt(demontageKg.toFixed(1)) + ' KG' : 'kein Bedarf', demontageSaecke > 0 ? "jumpToWpTab('backlog')" : null, { naLabel: '—' })}
+      ${cockpitTile('Eimer auffüllen', eimerListe.length > 0 ? eimerListe.length : null, eimerListe.length > 0 ? 'Rohstoffe betroffen' : 'kein Bedarf', eimerListe.length > 0 ? "jumpToWpTab('backlog')" : null)}
+      ${cockpitTile('Fertigware umfüllen', fwDemontagePos > 0 ? fwDemontagePos : null, fwDemontagePos > 0 ? fmt(fwDemontageKg.toFixed(1)) + ' KG' : 'kein Bedarf', fwDemontagePos > 0 ? "jumpToWpTab('backlog')" : null)}
+      ${cockpitTile('Amazon FBA', fmt(fbaSofort), `sofort versendbar · ${fmt(fbaNeu)} nach Produktion`, "jumpToWpTab('versand')")}
     </div>`;
 
-  // "Handlungsbedarf" — nur tatsächliche Aufgaben, maximal 6, keine Warnung
-  // ohne Grund (Davids Grundprinzip: keine Warnungen ohne Handlungsbedarf).
-  const todos = [];
-  if (prio1.length > 0)
-    todos.push({ label: `${prio1.length} konkrete Kundenbedarfe im Produktionsbacklog prüfen`, action: "jumpToWpTab('backlog')" });
-  if (wp.summary.rohwareDringend > 0)
-    todos.push({ label: `Rohstoffeinkauf freigeben — ${wp.summary.rohwareDringend} Familie${wp.summary.rohwareDringend !== 1 ? 'n' : ''} dringend`, action: "jumpToWpTab('einkauf')" });
-  if (wp.summary.fbaDringend > 0)
-    todos.push({ label: `FBA-Nachschub dringend — ${wp.summary.fbaDringend} Artikel`, action: "jumpToWpTab('versand')" });
-  if (demontageFam.length > 0)
-    todos.push({ label: `Demontage vorbereiten — ${demontageFam.length} Familie${demontageFam.length !== 1 ? 'n' : ''} betroffen`, action: "jumpToWpTab('bestand')" });
-  if (wp.summary.ueberfaelligeBestellungen > 0)
-    todos.push({ label: `${wp.summary.ueberfaelligeBestellungen} überfällige Bestellung${wp.summary.ueberfaelligeBestellungen !== 1 ? 'en' : ''} — Lieferant nachfassen`, action: "jumpToWpTab('einkauf')" });
+  const plcTile = (() => {
+    if (dashboardPlc === null) return cockpitTile('PLC / Strategiewechsel', null, 'noch nicht geprüft — klicken zum Laden (~20–30 Sek.)', 'loadDashboardPlc()', { naLabel: '○' });
+    if (dashboardPlc === 'loading') return cockpitTile('PLC / Strategiewechsel', null, 'wird geladen…', null, { naLabel: '…' });
+    if (dashboardPlc.error) return cockpitTile('PLC / Strategiewechsel', null, 'Fehler: ' + dashboardPlc.error, 'loadDashboardPlc()', { naLabel: '⚠' });
+    const abw = (dashboardPlc.items || []).filter(i => i.abweichung).length;
+    return cockpitTile('PLC / Strategiewechsel', abw, `Abweichungen · ${dashboardPlc.summary.launch} in Launch-Phase`, "jumpToWpTab('bestand')");
+  })();
 
+  const bestandsoptimierung = `
+    <div class="cockpit-row">
+      ${cockpitTile('MHD-Verlängerung', mhd ? mhd.items.length : null, mhd ? `${mhd.summary.versandrisiko} mit Versandrisiko` : 'Daten nicht geladen', "jumpToWpTab('bestand')")}
+      ${cockpitTile('Buyback an ACT', buyback ? (buyback.candidates || []).length : null, buyback ? 'Kandidaten' : 'Daten nicht geladen', "jumpToWpTab('bestand')")}
+      ${cockpitTile('Abschreibung', abschreiben ? abschreiben.items.length : null, abschreiben ? 'abgelaufene Chargen' : 'Daten nicht geladen', "jumpToWpTab('bestand')")}
+      ${cockpitTile('Überreichweiten', ueberbestandFam.length > 0 ? ueberbestandFam.length : null, ueberbestandFam.length > 0 ? 'Familien betroffen' : 'kein Überbestand', ueberbestandFam.length > 0 ? "jumpToWpTab('einkauf')" : null)}
+      ${plcTile}
+    </div>`;
+
+  const lfSortiment = wp.lieferfaehigkeitSortiment || [];
   const staleSources = sync ? sync.sources.filter(s => {
     if (!s.updatedAt) return true;
     const days = (Date.now() - new Date(s.updatedAt).getTime()) / 86400000;
     return ['stock', 'purchaseOrders', 'productionOrders', 'fbaStock', 'fbaShipments'].includes(s.key) && days > 7;
   }) : [];
-  if (staleSources.length > 0)
-    todos.push({ label: `Datenquelle${staleSources.length !== 1 ? 'n' : ''} aktualisieren — ${staleSources.map(s => SYNC_SOURCES.find(x => x.key === s.key)?.label || s.key).join(', ')} älter als 7 Tage`, action: "showView('sync')" });
 
-  const todoHtml = todos.length
-    ? `<div class="table-box"><div class="table-box-header"><h3>Diese Woche</h3></div>
-        <div class="todo-list">${todos.slice(0, 6).map(t => `<div class="todo-item" onclick="${t.action}">${t.label}</div>`).join('')}</div>
-      </div>`
-    : `<div class="table-box"><div style="padding:24px;text-align:center;color:var(--success)">✓ Keine dringenden Maßnahmen — Wochenplan öffnen für Details.</div></div>`;
+  const ausnahmen = `
+    <div class="cockpit-row">
+      ${cockpitTile('Lieferengpässe', lfSortiment.length > 0 ? lfSortiment.length : null, lfSortiment.length > 0 ? 'Rohware-Familien' : 'keine Engpässe', lfSortiment.length > 0 ? "jumpToWpTab('ausnahmen')" : null)}
+      ${cockpitTile('Gefährdete Kundenaufträge', null, 'wird im täglichen MRPeasy-Lauf geprüft (echter Buchungsstatus)', null, { naLabel: 'ⓘ' })}
+      ${cockpitTile('Überfällige Bestellungen', wp.summary.ueberfaelligeBestellungen > 0 ? wp.summary.ueberfaelligeBestellungen : null, wp.summary.ueberfaelligeBestellungen > 0 ? 'POs — Lieferant nachfassen' : 'keine überfällig', wp.summary.ueberfaelligeBestellungen > 0 ? "jumpToWpTab('ausnahmen')" : null)}
+      ${cockpitTile('Veraltete Daten', staleSources.length > 0 ? staleSources.length : null, staleSources.length > 0 ? staleSources.map(s => SYNC_SOURCES.find(x => x.key === s.key)?.label || s.key).join(', ') : 'alle Quellen aktuell', staleSources.length > 0 ? "showView('sync')" : null)}
+    </div>`;
 
-  return cards + todoHtml;
+  return cockpitGroupTitle('Versorgung & Produktion') + versorgung
+       + cockpitGroupTitle('Bestandsoptimierung') + bestandsoptimierung
+       + cockpitGroupTitle('Ausnahmen') + ausnahmen;
 }
 
 function renderDashboard(d, wp, sync) {
@@ -2690,6 +2732,44 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
       </table></div>
     </div>` : '';
 
+  // ── Sektion: Sack-Demontage (Einkauf-Stufe 2, -9-Säcke öffnen) ─────────────
+  const demontageSackFam = d.families.filter(f => f.einkauf.demontageSaecke > 0);
+  const sectionDemontage = demontageSackFam.length ? `
+    <div class="wp-section">
+      <div class="wp-section-header">
+        <span style="font-size:1.1rem">📦</span>
+        <h3>Säcke öffnen</h3>
+        <span class="wp-badge">${demontageSackFam.reduce((s,f) => s + f.einkauf.demontageSaecke, 0)} Gebinde</span>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Familie</th><th>Rohware</th><th>Sack-SKU</th><th style="text-align:right">Gebinde</th><th style="text-align:right">KG</th></tr></thead>
+        <tbody>${demontageSackFam.map(f => `<tr>
+          <td>${f.familyKey}</td><td style="font-size:0.82rem">${f.rohwareName}</td><td><strong>${f.sack9Sku}</strong></td>
+          <td style="text-align:right;font-weight:700">${f.einkauf.demontageSaecke}</td>
+          <td style="text-align:right">${(f.einkauf.demontageSaecke * f.sackKg).toLocaleString('de',{maximumFractionDigits:1})}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>
+    </div>` : '';
+
+  // ── Sektion: Fertigware umfüllen (Einkauf-Stufe 3, Überreichweite zurückbauen) ──
+  const fwDemontageFam = d.families.filter(f => (f.einkauf.fertigwareDemontage || []).length > 0);
+  const sectionFwDemontage = fwDemontageFam.length ? `
+    <div class="wp-section">
+      <div class="wp-section-header">
+        <span style="font-size:1.1rem">♻️</span>
+        <h3>Fertigware umfüllen</h3>
+        <span class="wp-badge">${fwDemontageFam.reduce((s,f) => s + f.einkauf.fertigwareDemontage.length, 0)} Positionen</span>
+      </div>
+      <div style="padding:8px 20px 0;font-size:0.75rem;color:var(--muted)">Andere Packungsgröße derselben Familie wird zu Rohware zurückgebaut (Überreichweite, MHD-/FBA-geprüft).</div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Familie</th><th>SKU</th><th style="text-align:right">Stk.</th><th style="text-align:right">KG</th></tr></thead>
+        <tbody>${fwDemontageFam.flatMap(f => f.einkauf.fertigwareDemontage.map(d2 => `<tr>
+          <td>${f.familyKey}</td><td><strong>${d2.sku}</strong></td>
+          <td style="text-align:right;font-weight:700">${fmt(d2.stk)}</td><td style="text-align:right">${d2.kg}</td>
+        </tr>`)).join('')}</tbody>
+      </table></div>
+    </div>` : '';
+
   // ── Sektion 4: Einkaufen ───────────────────────────────────────────────────
   // Zeige alle Familien mit Einkaufsbedarf ODER mit offenen Bestellungen
   // Nur Artikel mit offener Kaufaktion — gedeckte Artikel sind keine Aufgabe mehr
@@ -3038,7 +3118,7 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
   const bestandsmassnahmenUrgent = (mhdExtend?.items?.length || 0) > 0 || (abschreiben?.items?.length || 0) > 0;
 
   const wpTabsPrimary = [
-    { key: 'backlog',     label: 'Produktion',        icon: '🗂️', content: sectionBacklog + sectionEimer, count: backlog.length, urgent: backlog.some(b => b.prioritaet <= 2) },
+    { key: 'backlog',     label: 'Produktion',        icon: '🗂️', content: sectionBacklog + sectionDemontage + sectionFwDemontage + sectionEimer, count: backlog.length, urgent: backlog.some(b => b.prioritaet <= 2) },
     { key: 'einkauf',     label: 'Einkauf',           icon: '🛒', content: section4,  count: kaufenFam.length,    urgent: d.summary.rohwareDringend > 0 },
     { key: 'versand',     label: 'Amazon FBA',        icon: '✈️', content: section1, count: fbaVersand.length, urgent: d.summary.fbaDringend > 0 },
     { key: 'ausnahmen',   label: 'Ausnahmen',         icon: '⚠️', content: sectionAusnahmen, count: lfSortiment.length, urgent: lfSortiment.length > 0 },
