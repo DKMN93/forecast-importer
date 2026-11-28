@@ -1880,6 +1880,8 @@ function renderArtikel() {
       <td style="text-align:center">${stockoutCell(a)}</td>
       <td style="text-align:center">${editField(a.nr, 'lieferzeitWochen', a.lieferzeitWochen, a.lieferzeitCustom, 'Wo.', p.globalLieferzeit)}</td>
       <td style="text-align:center">${editField(a.nr, 'targetMonths', a.targetMonths, a.targetCustom, 'Mo.', p.globalTarget)}</td>
+      <td style="text-align:center">${editField(a.nr, 'targetDays', a.targetDays, a.targetDaysCustom, 'Tg.', a.globalTargetDays)}</td>
+      <td style="text-align:center">${a.isFertigware ? '<span style="color:var(--muted)">—</span>' : editField(a.nr, 'anbruchTargetDays', a.anbruchTargetDays, a.anbruchTargetDaysCustom, 'Tg.', p.globalAnbruchTargetDays)}</td>
       <td style="text-align:right">${a.beutelPW != null && a.beutelPW > 0 ? fmt(a.beutelPW) : '<span style="color:var(--muted)">—</span>'}</td>
       <td style="text-align:right">${a.zuProduzieren > 0 ? `<span style="color:var(--danger);font-weight:700">${a.zuProduzieren.toLocaleString('de')}</span>` : '<span style="color:var(--muted)">—</span>'}</td>
       <td style="text-align:right;font-weight:700;color:var(--accent)">${a.hasSales ? a.vorschlag.toLocaleString('de') : '—'}</td>
@@ -1906,7 +1908,9 @@ function renderArtikel() {
       <button class="btn-ghost btn-sm" onclick="downloadCsv()">MRPeasy CSV</button>
     </div>
     <div style="font-size:0.75rem;color:var(--muted);margin-bottom:8px;padding:0 2px">
-      Global: Lieferzeit ${p.globalLieferzeit} Wo. · Ziel-Reichweite ${p.globalTarget} Mo. · Doppelklick auf Eingabefeld = Reset auf Global
+      Global: Lieferzeit ${p.globalLieferzeit} Wo. · Ziel-Reichweite ${p.globalTarget} Mo. ·
+      Rohware-Zielreichweite ${p.globalRohwareTargetDays} Tg. · Anbruch (Eimer) ${p.globalAnbruchTargetDays} Tg. · Fertigware-Lager ${p.globalFbmTargetDays} Tg. ·
+      Doppelklick auf Eingabefeld = Reset auf Global
     </div>
     <div class="table-box">
       <div class="table-wrap">
@@ -1922,6 +1926,8 @@ function renderArtikel() {
             <th style="text-align:center">Stockout Risk</th>
             <th style="text-align:center">Lieferzeit Wo.</th>
             <th style="text-align:center">Ziel Mo.</th>
+            <th style="text-align:center" title="Wochenplan-Zielreichweite in Tagen (Rohware gesamt bzw. Fertigware-Lager)">Ziel Tage</th>
+            <th style="text-align:center" title="Anbruch-Zielreichweite (Eimer + Nachfüllsack), nur Rohstoffe">Anbruch Tg.</th>
             <th style="text-align:right">Beutel/Wo</th>
             <th style="text-align:right">Zu prod.</th>
             <th style="text-align:right">Vorschlag Min</th>
@@ -1937,11 +1943,18 @@ function renderArtikel() {
   document.getElementById('artikelContent').innerHTML = html;
 }
 
+// Lädt die jeweils aktive Ansicht neu, die SKU-Overrides anzeigt — der
+// Rohstofffamilien-Explorer (aktuelle "Artikel & Bestände"-Ansicht) oder die
+// ältere Einzelartikel-Ansicht, falls diese je reaktiviert wird.
+async function reloadSkuOverrideViews() {
+  if (document.getElementById('familienContent')) await loadExplorerFamilien();
+  if (document.getElementById('artikelContent'))  { _artikelRaw = null; await loadArtikel(); }
+}
+
 async function saveSkuField(nr, field, value) {
   try {
     await api('/sku-targets', { method: 'POST', body: JSON.stringify({ nr, field, value }) });
-    _artikelRaw = null;
-    await loadArtikel();
+    await reloadSkuOverrideViews();
   } catch (e) {
     toast('Fehler beim Speichern: ' + e.message, 'err');
   }
@@ -1950,8 +1963,7 @@ async function saveSkuField(nr, field, value) {
 async function resetSkuField(nr, field, inputEl) {
   try {
     await api('/sku-targets', { method: 'POST', body: JSON.stringify({ nr, field, value: null }) });
-    _artikelRaw = null;
-    await loadArtikel();
+    await reloadSkuOverrideViews();
   } catch (e) {
     toast('Fehler: ' + e.message, 'err');
   }
@@ -3071,20 +3083,21 @@ async function jumpToWpTab(tabKey) {
 // nur für die Nachfrage-Aufschlüsselung je Bundle (Detailinformation, Davids
 // Briefing 7.6 — bewusst nicht als eigene Statuslogik verwendet). Kein neuer
 // Server-Endpunkt, keine zweite Berechnung von Bestand/Status/Reichweite.
-let explorerWp = null, explorerLager = null, explorerMhd = null, explorerAbschreiben = null;
+let explorerWp = null, explorerLager = null, explorerMhd = null, explorerAbschreiben = null, explorerSkuTargets = null;
 const explorerExpanded = new Set();
 const explorerFilter = { q: '', chip: 'alle' };
 
 async function loadExplorerFamilien() {
   document.getElementById('familienContent').innerHTML = '<div class="loading-overlay"><div class="spinner"></div>Lade Rohstofffamilien…</div>';
   try {
-    const [wp, lager, mhd, abschreiben] = await Promise.all([
+    const [wp, lager, mhd, abschreiben, skuTargets] = await Promise.all([
       api('/wochenplanung?days=' + getPeriodDays()),
       api('/lagerbestand?days=' + getPeriodDays()).catch(() => null),
       api('/mhd-extend').catch(() => null),
       api('/abschreiben').catch(() => null),
+      api('/sku-targets').catch(() => ({})),
     ]);
-    explorerWp = wp; explorerLager = lager; explorerMhd = mhd; explorerAbschreiben = abschreiben;
+    explorerWp = wp; explorerLager = lager; explorerMhd = mhd; explorerAbschreiben = abschreiben; explorerSkuTargets = skuTargets;
     renderExplorerFamilien();
     document.getElementById('topbarMeta').textContent = new Date().toLocaleString('de-DE');
   } catch (e) {
@@ -3254,11 +3267,29 @@ function buildExplorerDemandMatrix(fam) {
     </div>`;
 }
 
+// Editierbares Feld für individuelle Zielreichweiten-Overrides (sku-targets.json
+// über /api/sku-targets) — global nutzbar, u.a. im Rohstofffamilien-Explorer.
+function editField(nr, field, val, isCustom, unit, globalVal, w = 58) {
+  return `<input type="number" step="0.5" min="0"
+      value="${val}" title="${isCustom ? 'Individuell (Doppelklick = Reset auf Global: ' + globalVal + ' ' + unit + ')' : 'Global: ' + globalVal + ' ' + unit}"
+      onchange="saveSkuField('${nr}','${field}',this.value)"
+      ondblclick="resetSkuField('${nr}','${field}',this)"
+      style="width:${w}px;text-align:center;padding:2px 4px;border-radius:4px;
+             border:1px solid ${isCustom ? 'var(--accent)' : 'var(--border)'};
+             background:${isCustom ? 'rgba(0,68,54,0.18)' : 'var(--surface)'};
+             color:var(--text);font-size:0.8rem">`;
+}
+
 function buildExplorerFamilyDetail(f, lagerFam) {
   const fmt   = v => v != null ? Number(v).toLocaleString('de') : '—';
   const fmtKg = v => v != null ? Number(v).toLocaleString('de', {minimumFractionDigits:1, maximumFractionDigits:1}) : '—';
 
-  const fbmRows = (f.fbmProduction || []).map(p => `
+  const globalFbmTargetDays = explorerWp?.period?.fbmTargetDays ?? 14;
+  const fbmRows = (f.fbmProduction || []).map(p => {
+    const ov = (explorerSkuTargets || {})[p.sku] || {};
+    const custom = ov.targetDays !== undefined;
+    const targetDaysVal = ov.targetDays ?? globalFbmTargetDays;
+    return `
     <tr>
       <td><strong>${p.sku}</strong>${!p.isActiveStock ? ' <span class="badge badge-muted" style="font-size:0.65rem">Ad-hoc</span>' : ''}</td>
       <td style="text-align:right">${fmt(p.current)}</td>
@@ -3266,7 +3297,9 @@ function buildExplorerFamilyDetail(f, lagerFam) {
       <td style="text-align:right">${fmt(p.target)}</td>
       <td style="text-align:right">${p.reichweiteWochen !== null ? p.reichweiteWochen.toLocaleString('de',{minimumFractionDigits:1,maximumFractionDigits:1}) + ' Wo.' : '—'}</td>
       <td style="text-align:right">${p.prodNeed > 0 ? '<strong style="color:var(--danger)">' + fmt(p.prodNeed) + '</strong>' : '—'}</td>
-    </tr>`).join('');
+      <td style="text-align:center">${editField(p.sku, 'targetDays', targetDaysVal, custom, 'Tg.', globalFbmTargetDays, 48)}</td>
+    </tr>`;
+  }).join('');
 
   const fbaRows = (f.fbaAll || []).map(x => `
     <tr>
@@ -3292,11 +3325,37 @@ function buildExplorerFamilyDetail(f, lagerFam) {
   const demandHtml = lagerFam ? buildExplorerDemandMatrix(lagerFam)
     : '<div style="color:var(--muted);font-size:0.82rem">Nachfrage-Aufschlüsselung nicht verfügbar.</div>';
 
+  // Individuelle Zielreichweiten Rohware/Anbruch (Etappe 3, Davids Vorgabe
+  // 28.11.2026): dieselbe A-Artikelnummer (f.rohwareNr) trägt zwei unabhängig
+  // überschreibbare Werte — Gesamt-Rohware (targetDays) und Anbruch/Eimer
+  // (anbruchTargetDays). "Tatsächlich wirksam" ist effektiveRohwareTargetDays
+  // (berücksichtigt zusätzlich eine evtl. längere gepflegte Lieferzeit).
+  const per = explorerWp?.period || {};
+  const rohwareOv = (explorerSkuTargets || {})[f.rohwareNr] || {};
+  const rohwareCustom = rohwareOv.targetDays !== undefined;
+  const rohwareVal    = rohwareOv.targetDays ?? (per.rohwareTargetDays ?? 28);
+  const anbruchCustom = rohwareOv.anbruchTargetDays !== undefined;
+  const anbruchVal    = rohwareOv.anbruchTargetDays ?? (per.anbruchTargetDays ?? 14);
+
+  const zielreichweitenHtml = `
+    <div style="display:flex;flex-direction:column;gap:10px;font-size:0.82rem">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <span>Rohware gesamt</span>${editField(f.rohwareNr, 'targetDays', rohwareVal, rohwareCustom, 'Tg.', per.rohwareTargetDays ?? 28)}
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <span>Anbruch (Eimer)</span>${editField(f.rohwareNr, 'anbruchTargetDays', anbruchVal, anbruchCustom, 'Tg.', per.anbruchTargetDays ?? 14)}
+      </div>
+      <div style="color:var(--muted);font-size:0.72rem;border-top:1px solid var(--border);padding-top:8px">
+        Tatsächlich wirksam: <strong style="color:var(--text)">${fmt(f.einkauf.effektiveRohwareTargetDays)} Tage</strong>
+        ${f.einkauf.effektiveRohwareTargetDays > rohwareVal ? ' (durch gepflegte Lieferzeit verlängert)' : ''}
+      </div>
+    </div>`;
+
   return `
   <div class="explorer-detail">
     <div class="explorer-detail-col">
       <div class="explorer-detail-title">Bestand</div>
-      ${fbmRows ? `<table class="explorer-mini-table"><thead><tr><th>SKU</th><th style="text-align:right">Bestand</th><th style="text-align:right">Ø/Wo</th><th style="text-align:right">Ziel</th><th style="text-align:right">Reichw.</th><th style="text-align:right">Produzieren</th></tr></thead><tbody>${fbmRows}</tbody></table>` : '<div style="color:var(--muted);font-size:0.82rem">Keine Fertigware-Größen mit Verkäufen.</div>'}
+      ${fbmRows ? `<table class="explorer-mini-table"><thead><tr><th>SKU</th><th style="text-align:right">Bestand</th><th style="text-align:right">Ø/Wo</th><th style="text-align:right">Ziel</th><th style="text-align:right">Reichw.</th><th style="text-align:right">Produzieren</th><th style="text-align:center" title="Individuelle Zielreichweite (Tage), Doppelklick = Reset auf Global">Ziel Tg.</th></tr></thead><tbody>${fbmRows}</tbody></table>` : '<div style="color:var(--muted);font-size:0.82rem">Keine Fertigware-Größen mit Verkäufen.</div>'}
       ${fbaRows ? `<div style="margin-top:10px;font-size:0.72rem;font-weight:700;text-transform:uppercase;color:var(--muted)">Amazon FBA</div><table class="explorer-mini-table"><thead><tr><th>SKU</th><th style="text-align:right">Bestand</th><th style="text-align:right">Reichw.</th><th style="text-align:right">Senden</th><th style="text-align:right">Produzieren</th></tr></thead><tbody>${fbaRows}</tbody></table>` : ''}
     </div>
     <div class="explorer-detail-col">
@@ -3306,6 +3365,10 @@ function buildExplorerFamilyDetail(f, lagerFam) {
     <div class="explorer-detail-col">
       <div class="explorer-detail-title">Empfohlene Maßnahmen</div>
       ${massnahmen.length ? `<ul class="explorer-massnahmen">${massnahmen.map(m => `<li>${m}</li>`).join('')}</ul>` : '<div style="color:var(--success);font-size:0.82rem">✓ Keine Maßnahme erforderlich.</div>'}
+    </div>
+    <div class="explorer-detail-col">
+      <div class="explorer-detail-title">Zielreichweiten</div>
+      ${zielreichweitenHtml}
     </div>
   </div>`;
 }

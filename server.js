@@ -1487,6 +1487,11 @@ app.get('/api/artikel', async (req, res) => {
     const globalTarget    = cfg.targetMonths || 2;
     const globalLieferzeit = cfg.lieferzeitWochen || 2;
     const months          = days / 30;
+    // Dieselben Zielreichweiten (Tage) wie im Wochenplan (Etappe 1/2) — hier
+    // nur zur Anzeige/Bearbeitung im Artikel-Explorer, keine eigene Logik.
+    const globalRohwareTargetDays = cfg.rohwareTargetDays || 28;
+    const globalAnbruchTargetDays = cfg.anbruchTargetDays || 14;
+    const globalFbmTargetDays     = cfg.fbmTargetDays     || 14;
 
     const artData    = loadArticles();
     const artItems   = artData.items || {};
@@ -1558,6 +1563,17 @@ app.get('/api/artikel', async (req, res) => {
       const zuProduzieren = isFertigware && art.minQty > 0 && bestand < art.minQty
         ? Math.ceil(art.minQty - bestand) : 0;
 
+      // Individuelle Zielreichweite (Tage) — gleicher Mechanismus wie im
+      // Wochenplan (Etappe 1/2, Feld "targetDays"/"anbruchTargetDays" in
+      // sku-targets.json), hier nur zur Anzeige/Bearbeitung im Artikel-
+      // Explorer (Etappe 3). Rohstoffe haben zusätzlich die unabhängige
+      // Anbruch-Zielreichweite (Eimer/Nachfüllsack).
+      const globalTargetDays = isFertigware ? globalFbmTargetDays : globalRohwareTargetDays;
+      const targetDays       = artSku.targetDays ?? globalTargetDays;
+      const targetDaysCustom = artSku.targetDays !== undefined;
+      const anbruchTargetDays       = !isFertigware ? (artSku.anbruchTargetDays ?? globalAnbruchTargetDays) : null;
+      const anbruchTargetDaysCustom = !isFertigware ? artSku.anbruchTargetDays !== undefined : false;
+
       return {
         nr: art.nr, name: art.name, group: art.group || '',
         unit: art.unit || '', weightKg: art.weightKg || 0,
@@ -1576,6 +1592,9 @@ app.get('/api/artikel', async (req, res) => {
         lieferzeitWochen:  lieferzeit,
         lieferzeitCustom:  artSku.lieferzeitWochen !== undefined,
         purchasePrice,
+        targetDays, targetDaysCustom, globalTargetDays,
+        anbruchTargetDays, anbruchTargetDaysCustom,
+        isFertigware,
         vorschlag,
         deltaMin:  art.minQty > 0 ? vorschlag - art.minQty : null,
         unterMin:  art.minQty > 0 && bestand < art.minQty,
@@ -1590,7 +1609,8 @@ app.get('/api/artikel', async (req, res) => {
     result.sort((a, b) => (handlungOrder[a.handlung] ?? 5) - (handlungOrder[b.handlung] ?? 5));
 
     res.json({
-      period:      { days, months: +months.toFixed(1), globalTarget, globalLieferzeit },
+      period:      { days, months: +months.toFixed(1), globalTarget, globalLieferzeit,
+                     globalRohwareTargetDays, globalAnbruchTargetDays, globalFbmTargetDays },
       updatedAt:   artData.updatedAt || null,
       items:       result,
     });
@@ -3598,7 +3618,8 @@ async function buildWochenplanungData(reqDays) {
     };
 
     return {
-      period:    { days, weeks: +weeks.toFixed(2), targetWeeks: +targetWeeks.toFixed(2), minVelocityForStock, adHocMaxVelocity },
+      period:    { days, weeks: +weeks.toFixed(2), targetWeeks: +targetWeeks.toFixed(2), minVelocityForStock, adHocMaxVelocity,
+                   rohwareTargetDays, anbruchTargetDays, fbmTargetDays },
       updatedAt: {
         articles: artData.updatedAt || null,
         main:     mainData.updatedAt || null,
