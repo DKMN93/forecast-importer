@@ -391,6 +391,19 @@ function parseMrpCsv(buffer) {
 // articles.json SKU A00133). Sellerboard/Amazon-Quellen (FBA/FBM-Stock,
 // Shipments) können aber im englischen Format liefern ("1,234.56"). Diese
 // Funktion erkennt beide Formate, statt nur Komma→Punkt zu tauschen.
+// Warnt einmalig je exakt mehrdeutigem Rohwert (einzelner Trenner + genau 3
+// Nachkommastellen, z.B. "1.234" oder "1,234") — hier lässt sich aus dem Wert
+// allein nicht entscheiden, ob Tausendergruppierung oder Dezimaltrenner
+// gemeint ist. Echte MRPeasy-/Sellerboard-Exporte haben das bisher nie
+// gezeigt (siehe Kommentar unten); taucht es doch auf, soll es sichtbar in
+// den Logs auftauchen statt still (ggf. falsch) interpretiert zu werden.
+const _warnedAmbiguousNumbers = new Set();
+function warnAmbiguousNumber(raw, interpretedAs) {
+  if (_warnedAmbiguousNumbers.has(raw)) return;
+  _warnedAmbiguousNumbers.add(raw);
+  console.warn(`[parseNumberRobust] Mehrdeutiger Zahlwert "${raw}" — als ${interpretedAs} interpretiert, bitte Quelle/Format prüfen.`);
+}
+
 function parseNumberRobust(v) {
   if (v === null || v === undefined) return 0;
   let s = String(v).trim();
@@ -408,13 +421,18 @@ function parseNumberRobust(v) {
     // Tausendergruppierung ("1,234" = 1234); sonst deutscher Dezimaltrenner.
     const afterLastComma = s.length - lastComma - 1;
     const commaCount = s.split(',').length - 1;
+    if (commaCount === 1 && afterLastComma === 3) warnAmbiguousNumber(s, 'Tausendergruppierung');
     s = (commaCount > 1 || afterLastComma === 3) ? s.replace(/,/g, '') : s.replace(',', '.');
   } else if (lastDot !== -1) {
     // Nur Punkt: mehrere Punkte → Tausendergruppierung, alle entfernen.
     // Ein einzelner Punkt bleibt Dezimaltrenner (deckt sowohl "1234.56" als
     // auch die bestätigt ungruppierten MRPeasy-Werte wie "11884.9" ab).
     const dotCount = s.split('.').length - 1;
-    if (dotCount > 1) s = s.replace(/\./g, '');
+    if (dotCount > 1) {
+      s = s.replace(/\./g, '');
+    } else if (s.length - lastDot - 1 === 3) {
+      warnAmbiguousNumber(s, 'Dezimalzahl');
+    }
   }
   const n = parseFloat(s);
   return isNaN(n) ? 0 : n;
