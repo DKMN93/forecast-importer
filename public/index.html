@@ -2335,6 +2335,36 @@ async function loadWochenplanung() {
   }
 }
 
+async function loadPlc() {
+  const el = document.getElementById('plcContainer');
+  if (!el) return;
+  el.innerHTML = '<div class="loading-overlay" style="position:static;height:auto;padding:20px 0"><div class="spinner"></div>Lade PLC-Analyse…</div>';
+  try {
+    const plc = await api('/plc');
+    if (plc.error) { el.innerHTML = `<div class="wp-empty">${plc.error}</div>`; return; }
+    const abw = (plc.items || []).filter(i => i.abweichung);
+    const fmtStrat = s => ({ 'lagerartikel': 'Lagerartikel', 'ad-hoc': 'Ad-hoc', 'mitteldreher': 'Mitteldreher' }[s] || s || '—');
+    el.innerHTML = `
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+        <span class="wp-badge${abw.length ? ' urgent' : ''}" style="${abw.length ? 'background:rgba(200,60,60,0.3)' : 'background:rgba(46,125,82,0.3)'}">${abw.length} Strategiewechsel empfohlen</span>
+        <span class="wp-badge">${plc.summary.launch} in Launch-Phase</span>
+        <span class="wp-badge">${plc.summary.nichtBewertbar} ohne Verkaufsdaten</span>
+      </div>
+      ${abw.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>SKU</th><th>Name</th><th style="text-align:right">Ø/Wo. (30T)</th><th style="text-align:right">Ø/Wo. (90T)</th><th>Aktuell</th><th>Empfohlen</th></tr></thead>
+        <tbody>${abw.map(i => `<tr>
+          <td><strong>${i.sku}</strong></td><td style="font-size:0.78rem">${i.name}</td>
+          <td style="text-align:right">${i.vPW30}</td><td style="text-align:right">${i.vPW90}</td>
+          <td>${fmtStrat(i.tatsaechlicheStrategie)}</td>
+          <td style="color:var(--warn);font-weight:700">${fmtStrat(i.empfohleneStrategie)}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : '<div class="wp-empty">Keine Abweichungen zwischen aktueller und empfohlener Strategie.</div>'}
+      <button class="btn-ghost" style="margin-top:10px" onclick="loadPlc()">Neu laden</button>`;
+  } catch (e) {
+    el.innerHTML = `<div class="wp-empty">Fehler: ${e.message}</div>`;
+  }
+}
+
 function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
   const fmt     = v => v != null ? Number(v).toLocaleString('de') : '—';
   const fmtDate = iso => iso ? new Date(iso).toLocaleDateString('de-DE') : '—';
@@ -2624,6 +2654,30 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
     </div>`;
   }
 
+  // ── Sektion: Eimer-Nachfüllliste (Etappe 2) ────────────────────────────────
+  const eimerListe = d.eimerNachfuellliste || [];
+  const sectionEimer = eimerListe.length ? `
+    <div class="wp-section">
+      <div class="wp-section-header">
+        <span style="font-size:1.1rem">🪣</span>
+        <h3>Eimer-Nachfüllliste</h3>
+        <span class="wp-badge" style="background:rgba(200,150,60,0.3)">${eimerListe.length} Sack öffnen</span>
+      </div>
+      <div style="padding:8px 20px 0;font-size:0.75rem;color:var(--muted)">
+        Eimer + geöffneter Nachfüllsack gelten als ein gemeinsamer Bestand. Nur aufgeführt, wenn die Lücke einen spürbaren Teil eines ganzen Sacks ausmacht — unnötige Sacköffnungen werden vermieden.
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Familie</th><th>Rohware</th><th>Sack-SKU</th>
+          <th style="text-align:right">Eimer-Bestand (kg)</th><th style="text-align:right">Ziel (kg)</th><th style="text-align:right">Lücke (kg)</th>
+        </tr></thead>
+        <tbody>${eimerListe.map(e => `<tr>
+          <td>${e.familyKey}</td><td style="font-size:0.82rem">${e.rohwareName}</td><td><strong>${e.sackSku}</strong></td>
+          <td style="text-align:right">${e.eimerBestandKg}</td><td style="text-align:right">${e.zielKg}</td>
+          <td style="text-align:right;color:var(--warn);font-weight:700">${e.lueckeKg}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>
+    </div>` : '';
+
   // ── Sektion 4: Einkaufen ───────────────────────────────────────────────────
   // Zeige alle Familien mit Einkaufsbedarf ODER mit offenen Bestellungen
   // Nur Artikel mit offener Kaufaktion — gedeckte Artikel sind keine Aufgabe mehr
@@ -2900,6 +2954,49 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
     </div>`;
   }
 
+  // ── Sektion: Ausnahmen (Etappe 3, Davids Kategorie "Ausnahmen") ────────────
+  // Lieferfähigkeit Sortiment + überfällige Bestellungen. Gefährdete
+  // Kundenaufträge (Abschnitt 4A) laufen bewusst NICHT hier mit — das prüft
+  // der tägliche MRPeasy-Lauf live gegen den echten Buchungsstatus, eine
+  // zweite Berechnung hier wäre redundant und könnte veraltet sein.
+  const lfSortiment = d.lieferfaehigkeitSortiment || [];
+  const ueberfaellig = d.families.filter(f => f.einkauf.hasOverdue);
+  const sectionAusnahmen = `
+    <div class="wp-section">
+      <div class="wp-section-header">
+        <span style="font-size:1.1rem">⚠️</span>
+        <h3>Lieferfähigkeit Sortiment</h3>
+        <span class="wp-badge${lfSortiment.length ? ' urgent' : ''}" style="${lfSortiment.length ? 'background:rgba(200,60,60,0.3)' : 'background:rgba(46,125,82,0.3)'}">${lfSortiment.length} Familie${lfSortiment.length !== 1 ? 'n' : ''}</span>
+      </div>
+      <div style="padding:8px 20px 0;font-size:0.75rem;color:var(--muted)">
+        Rohware-Pool leer und kein rechtzeitiger Einkauf im Zulauf. Nur Größen gelistet, deren eigene Fertigware-Reichweite die Lücke nicht mehr abdeckt — "nicht bewertbar" heißt: keine Absatzdaten, nicht automatisch sicher.
+      </div>
+      ${lfSortiment.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Familie</th><th>Rohware</th><th>Grund</th><th>Betroffene SKUs</th><th>Nicht bewertbar</th></tr></thead>
+        <tbody>${lfSortiment.map(l => `<tr>
+          <td>${l.familyKey}</td><td style="font-size:0.82rem">${l.rohwareName}</td>
+          <td style="font-size:0.78rem">${l.grund}</td>
+          <td style="color:var(--danger);font-weight:700">${l.betroffeneSkus.join(', ') || '—'}</td>
+          <td style="color:var(--muted)">${l.nichtBewertbareSkus.join(', ') || '—'}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : '<div class="wp-empty">Keine Sortiments-Lieferfähigkeits-Ausnahmen.</div>'}
+    </div>
+    <div class="wp-section">
+      <div class="wp-section-header">
+        <span style="font-size:1.1rem">📮</span>
+        <h3>Überfällige Bestellungen</h3>
+        <span class="wp-badge${ueberfaellig.length ? ' urgent' : ''}">${ueberfaellig.length}</span>
+      </div>
+      ${ueberfaellig.length ? `<div class="table-wrap"><table>
+        <thead><tr><th>Familie</th><th>Rohware</th><th style="text-align:right">Reichweite (Tage)</th><th>Offene Bestellungen</th></tr></thead>
+        <tbody>${ueberfaellig.map(f => `<tr>
+          <td>${f.familyKey}</td><td style="font-size:0.82rem">${f.rohwareName}</td>
+          <td style="text-align:right">${f.einkauf.rohwareReichweiteTage ?? '—'}</td>
+          <td style="font-size:0.78rem">${f.einkauf.incomingOrders.map(o => o.poNr).join(', ')}</td>
+        </tr>`).join('')}</tbody>
+      </table></div>` : '<div class="wp-empty">Keine überfälligen Bestellungen.</div>'}
+    </div>`;
+
   // ── Tabs: 4 primäre Arbeits-Tabs (Davids Briefing 6.3) + 1 sekundärer
   // "Analysen"-Tab. Bestandsmaßnahmen fasst Buyback/MHD-Extend/Abschreiben
   // zusammen (eigener Rhythmus, reine Bestandshygiene, kein wöchentlicher
@@ -2908,15 +3005,31 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
   // deshalb in Analysen statt gleichrangig neben dem Produktionsbacklog zu
   // stehen. Umlagerung entfällt: ohne Transit-/Zwischenlager gibt es keinen
   // eigenen Umlagerungsschritt mehr, Versand und Produktion FBA sind zu
-  // einem Tab zusammengelegt.
-  const bestandsmassnahmenContent = section6 + section8 + section7;
+  // einem Tab zusammengelegt. Ausnahmen (Etappe 3) sind ein eigener Tab, kein
+  // neuer Hauptmenüpunkt — gefährdete Kundenaufträge laufen bewusst separat
+  // im täglichen MRPeasy-Lauf (echter Buchungsstatus statt Forecast-Schnappschuss).
+  // PLC ist bewusst NICHT Teil des normalen Wochenplan-Ladens (braucht ein
+  // Jahr Shopify-Bestellhistorie, ~20s) — eigener Button/Lazy-Load statt die
+  // sonst schnelle Wochenplan-Ansicht jedes Mal zu verzögern.
+  const sectionPlc = `
+    <div class="wp-section">
+      <div class="wp-section-header">
+        <span style="font-size:1.1rem">📈</span>
+        <h3>PLC — Strategiewechsel Ad-hoc/Lagerartikel</h3>
+      </div>
+      <div id="plcContainer" style="padding:16px 20px">
+        <button class="btn-primary" onclick="loadPlc()">PLC-Analyse laden (ca. 20–30 Sek., 400 Tage Verkaufshistorie)</button>
+      </div>
+    </div>`;
+  const bestandsmassnahmenContent = section6 + section8 + section7 + sectionPlc;
   const bestandsmassnahmenCount = (buyback?.candidates?.length || 0) + (mhdExtend?.items?.length || 0) + (abschreiben?.items?.length || 0);
   const bestandsmassnahmenUrgent = (mhdExtend?.items?.length || 0) > 0 || (abschreiben?.items?.length || 0) > 0;
 
   const wpTabsPrimary = [
-    { key: 'backlog',     label: 'Produktion',        icon: '🗂️', content: sectionBacklog, count: backlog.length, urgent: backlog.some(b => b.prioritaet <= 2) },
+    { key: 'backlog',     label: 'Produktion',        icon: '🗂️', content: sectionBacklog + sectionEimer, count: backlog.length, urgent: backlog.some(b => b.prioritaet <= 2) },
     { key: 'einkauf',     label: 'Einkauf',           icon: '🛒', content: section4,  count: kaufenFam.length,    urgent: d.summary.rohwareDringend > 0 },
     { key: 'versand',     label: 'Amazon FBA',        icon: '✈️', content: section1, count: fbaVersand.length, urgent: d.summary.fbaDringend > 0 },
+    { key: 'ausnahmen',   label: 'Ausnahmen',         icon: '⚠️', content: sectionAusnahmen, count: lfSortiment.length, urgent: lfSortiment.length > 0 },
     { key: 'bestand',     label: 'Bestandsmaßnahmen', icon: '🧰', content: bestandsmassnahmenContent, count: bestandsmassnahmenCount, urgent: bestandsmassnahmenUrgent },
   ];
   const wpTabsSecondary = [
