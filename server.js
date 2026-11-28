@@ -384,6 +384,42 @@ function parseMrpCsv(buffer) {
   return { headers: rows[0], rows: rows.slice(1) };
 }
 
+// Robuste Zahl-Konvertierung für Import-Spalten (Mengen, kg, Kosten etc.).
+// Grund: die bisherigen 8 Inline-Kopien (nur `replace(',', '.')`) gingen davon
+// aus, dass Werte NIE eine Tausendertrennung haben (MRPeasy-Exporte bestätigt
+// flach ohne Gruppierung, z.B. "11884,9" nicht "11.884,9" — siehe
+// articles.json SKU A00133). Sellerboard/Amazon-Quellen (FBA/FBM-Stock,
+// Shipments) können aber im englischen Format liefern ("1,234.56"). Diese
+// Funktion erkennt beide Formate, statt nur Komma→Punkt zu tauschen.
+function parseNumberRobust(v) {
+  if (v === null || v === undefined) return 0;
+  let s = String(v).trim();
+  if (s === '') return 0;
+  const lastComma = s.lastIndexOf(',');
+  const lastDot   = s.lastIndexOf('.');
+  if (lastComma !== -1 && lastDot !== -1) {
+    // Beide Trenner vorhanden — der zuletzt stehende ist der Dezimaltrenner,
+    // der andere reine Tausendergruppierung (z.B. "1.234,56" oder "1,234.56").
+    s = (lastComma > lastDot)
+      ? s.replace(/\./g, '').replace(',', '.')
+      : s.replace(/,/g, '');
+  } else if (lastComma !== -1) {
+    // Nur Komma: mehrere Kommas oder genau 3 Nachkommastellen → englische
+    // Tausendergruppierung ("1,234" = 1234); sonst deutscher Dezimaltrenner.
+    const afterLastComma = s.length - lastComma - 1;
+    const commaCount = s.split(',').length - 1;
+    s = (commaCount > 1 || afterLastComma === 3) ? s.replace(/,/g, '') : s.replace(',', '.');
+  } else if (lastDot !== -1) {
+    // Nur Punkt: mehrere Punkte → Tausendergruppierung, alle entfernen.
+    // Ein einzelner Punkt bleibt Dezimaltrenner (deckt sowohl "1234.56" als
+    // auch die bestätigt ungruppierten MRPeasy-Werte wie "11884.9" ab).
+    const dotCount = s.split('.').length - 1;
+    if (dotCount > 1) s = s.replace(/\./g, '');
+  }
+  const n = parseFloat(s);
+  return isNaN(n) ? 0 : n;
+}
+
 // ─── MRPeasy CSV Upload ───────────────────────────────────────────────────────
 
 const STOCK_FILE         = path.join(DATA_DIR, 'stock.json');
@@ -549,7 +585,7 @@ app.post('/api/upload-stock', upload.single('file'), (req, res) => {
     if (iSku === -1 || iStock === -1) return res.status(400).json({ error: 'Unbekanntes CSV-Format' });
 
     const IGNORIERTE_GRUPPEN = new Set(['Beutel', 'Etiketten', 'Kartons']);
-    const pf = v => parseFloat((v || '0').replace(',', '.')) || 0;
+    const pf = parseNumberRobust;
 
     // stockMain: gefiltert für Planungsberechnungen
     const stockMain    = {};
@@ -669,7 +705,7 @@ app.post('/api/upload-stock-lots', upload.single('file'), (req, res) => {
 
     if (iSku === -1 || iStock === -1) return res.status(400).json({ error: 'Unbekanntes Format – Artikelnr. oder Auf Lager nicht gefunden' });
 
-    const pf = v => parseFloat((v || '0').replace(',', '.')) || 0;
+    const pf = parseNumberRobust;
     const lots = {}; // Artikelnr. → [ { charge, standort, lagerort, aufLager, verfuegbar, verfallsdatum, mhd, lieferant, lieferantennummer, actMatchingId } ]
 
     for (let i = 1; i < lines.length; i++) {
@@ -743,7 +779,7 @@ app.post('/api/upload-articles', upload.single('file'), (req, res) => {
 
     if (iNr === -1 || iMin === -1) return res.status(400).json({ error: 'Unbekanntes Format – Artikelnr. oder Mindestbestand nicht gefunden' });
 
-    const pf = v => parseFloat((v || '0').replace(',', '.')) || 0;
+    const pf = parseNumberRobust;
     const articles = {};
     for (const cols of rows) {
       const nr = cols[iNr];
@@ -1571,7 +1607,7 @@ app.post('/api/upload-sellerboard-lager', upload.single('file'), (req, res) => {
     if (iSku === -1) return res.status(400).json({ error: 'SKU-Spalte nicht gefunden' });
     if (iStock === -1) return res.status(400).json({ error: 'FBA/FBM Stock-Spalte nicht gefunden' });
 
-    const pf = v => { const n = parseFloat(String(v).replace(',', '.')); return isNaN(n) ? 0 : n; };
+    const pf = parseNumberRobust;
 
     const items = {};
     for (let i = 1; i < rows.length; i++) {
@@ -1626,7 +1662,7 @@ app.post('/api/upload-sellerboard-shipments', upload.single('file'), (req, res) 
 
     if (iShipId === -1 || iProducts === -1) return res.status(400).json({ error: 'Unbekanntes Shipments-Format' });
 
-    const pf = v => { const n = parseFloat(String(v).replace(',', '.')); return isNaN(n) ? 0 : n; };
+    const pf = parseNumberRobust;
     // Sellerboard exports Status as empty for most shipments — only skip explicitly closed ones
     const INACTIVE_STATUSES = ['CLOSED', 'CANCELLED', 'DELETED', 'ERROR'];
 
@@ -1755,7 +1791,7 @@ app.post('/api/upload-purchase-orders', upload.single('file'), (req, res) => {
     // "Stk." — dort muss mit dem Gebindegewicht (weightKg) auf kg umgerechnet
     // werden, sonst würde z.B. "2 Gebinde" als "2 kg" statt 50 kg gezählt.
     const artItems = (loadArticles().items) || {};
-    const pf  = v => parseFloat((v || '0').replace(',', '.')) || 0;
+    const pf  = parseNumberRobust;
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const incoming = {}; // Artikelnr. (AXY oder -9-SKU) → { sku, name, totalKg, lieferant, orders[] }
 
@@ -1832,7 +1868,7 @@ app.post('/api/upload-production-orders', upload.single('file'), (req, res) => {
 
     if (iSku === -1 || iMenge === -1) return res.status(400).json({ error: 'Unbekanntes Format – Artikelnr. oder Menge nicht gefunden' });
 
-    const pf = v => parseFloat((v || '0').replace(',', '.')) || 0;
+    const pf = parseNumberRobust;
     const open = {}; // Artikelnr. → { qty, orders: [{moNr, menge, status, co}] }
 
     for (let i = 1; i < rows.length; i++) {
@@ -1906,13 +1942,32 @@ app.get('/api/sync-status', (req, res) => {
 // übervollem Pool auf null/null läuft und Überbestand gerade dort unsichtbar
 // macht, wo er am größten ist. Nur Chargen, die laut Lot-Import nachweislich von
 // ACT (Atlantic Chemicals Trading) stammen, da nur dorthin ein Rückverkauf geht.
+// Schutz gegen Doppelverplanung (seit 28.11.2026): eine Familie, die die aktuelle
+// Wochenplanung selbst für Produktion/Demontage braucht, wird hier komplett
+// ausgeschlossen — unabhängig von der eigenen (bewusst anderen) Reichweiten-
+// Definition oben. "Eigenbedarf/geplante Produktion schützen" hat Vorrang vor
+// der Überreichweiten-Erkennung.
 const BUYBACK_MIN_MONTHS  = 3;
 const ACT_LIEFERANT_MATCH = /atlantic chemicals/i;
 
-async function buildBuybackData(reqDays) {
+function buildBuybackExcludedFamilies(planData) {
+  const excluded = new Set();
+  for (const p of planData.produktionsbacklog || []) {
+    if (p.neuAnzulegenStk > 0) excluded.add(p.familyKey);
+  }
+  for (const f of planData.families || []) {
+    if ((f.einkauf?.demontageSaecke || 0) > 0) excluded.add(f.familyKey);
+    if ((f.einkauf?.fertigwareDemontage || []).length > 0) excluded.add(f.familyKey);
+  }
+  return excluded;
+}
+
+async function buildBuybackData(reqDays, excludeFamilies) {
   const cfg    = loadConfig();
   const days   = reqDays || cfg.forecastDays || 90;
   const months = days / 30;
+  const excluded = excludeFamilies || new Set();
+  const excludedFamiliesHit = [];
 
   const partsData = loadParts();
   const partsMap  = partsData.mapping || {};
@@ -1956,6 +2011,7 @@ async function buildBuybackData(reqDays) {
     const pool9Stk = sack9Art ? (sack9Art.available || 0) : 0;
     const poolKg   = rawKg + pool9Stk * sackKg;
     if (poolKg <= 0) continue;
+    if (excluded.has(prefix)) { excludedFamiliesHit.push(prefix); continue; }
 
     const vkgPM = months > 0 ? (kgPerPrefix[prefix] || 0) / months : 0;
     const reichweiteMonate = vkgPM > 0 ? +(poolKg / vkgPM).toFixed(1) : null;
@@ -2037,6 +2093,7 @@ async function buildBuybackData(reqDays) {
     summary: {
       total:   candidates.length,
       totalKg: +candidates.reduce((s, c) => s + c.actKg, 0).toFixed(1),
+      ausgeschlossenWegenPlanung: excludedFamiliesHit,
     },
   };
 }
@@ -2044,7 +2101,9 @@ async function buildBuybackData(reqDays) {
 app.get('/api/buyback', async (req, res) => {
   try {
     const days = parseInt(req.query.days) || null;
-    const data = await buildBuybackData(days);
+    const planData = await buildWochenplanungData(days);
+    const excluded = buildBuybackExcludedFamilies(planData);
+    const data = await buildBuybackData(days, excluded);
     res.json(data);
   } catch (e) {
     console.error(e);
