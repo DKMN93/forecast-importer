@@ -4,8 +4,6 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>INGREO · Forecast & Planning</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Libre+Baskerville:wght@400;700&family=Open+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 <style>
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -22,19 +20,25 @@
   --warn: #A05C47;
   --danger: #B94040;
   --radius: 8px;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
-body { background: var(--bg); color: var(--text); font-family: 'Open Sans', sans-serif; min-height: 100vh; display: flex; }
+body { background: var(--bg); color: var(--text); font-family: var(--font-sans); min-height: 100vh; display: flex; }
 
 /* ── Sidebar ── */
 .sidebar { width: 230px; background: var(--accent); display: flex; flex-direction: column; padding: 0; position: fixed; top: 0; left: 0; bottom: 0; z-index: 50; transition: transform 0.2s ease; }
 .sidebar-logo { padding: 28px 24px 24px; border-bottom: 1px solid rgba(255,255,255,0.1); }
-.sidebar-logo h2 { font-family: 'Open Sans', sans-serif; font-size: 1.3rem; font-weight: 700; color: #FFFFFF; letter-spacing: 0.12em; }
+.sidebar-logo h2 { font-family: var(--font-sans); font-size: 1.3rem; font-weight: 700; color: #FFFFFF; letter-spacing: 0.12em; }
 .sidebar-logo p { font-size: 0.7rem; color: var(--accent2); margin-top: 3px; letter-spacing: 0.04em; text-transform: uppercase; }
 .nav { padding: 16px 0; flex: 1; }
 .nav-item { display: flex; align-items: center; gap: 10px; padding: 11px 24px; cursor: pointer; font-size: 0.86rem; font-weight: 500; color: rgba(255,255,255,0.6); border-left: 3px solid transparent; transition: all 0.15s; }
 .nav-item:hover { color: #fff; background: rgba(255,255,255,0.08); }
 .nav-item.active { color: #fff; border-left-color: var(--accent2); background: rgba(255,255,255,0.1); font-weight: 600; }
 .nav-item .icon { font-size: 1rem; width: 20px; text-align: center; }
+/* Einheitliche, zurückhaltende Icon-Optik statt bunter Emoji-Stile (Nav, Wochenplan-Tabs, Sektionsköpfe) */
+.nav-item .icon,
+.wp-tab > span:first-child,
+.wp-section-header > span:first-child { filter: grayscale(1) contrast(0.85) opacity(0.8); }
+.nav-item.active .icon { opacity: 1; }
 .nav-secondary { margin-top: 16px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08); }
 .sidebar-bottom { padding: 16px 24px; border-top: 1px solid rgba(255,255,255,0.1); }
 .status-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: rgba(255,255,255,0.3); margin-right: 6px; }
@@ -45,7 +49,7 @@ body { background: var(--bg); color: var(--text); font-family: 'Open Sans', sans
 /* ── Main ── */
 .main { margin-left: 230px; flex: 1; min-height: 100vh; min-width: 0; }
 .topbar { background: var(--surface); border-bottom: 1px solid var(--border); padding: 16px 32px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-.topbar h1 { font-family: 'Libre Baskerville', serif; font-size: 1.05rem; font-weight: 700; color: var(--accent); }
+.topbar h1 { font-family: var(--font-sans); font-size: 1.05rem; font-weight: 700; color: var(--accent); }
 .topbar-meta { font-size: 0.78rem; color: var(--muted); }
 .content { padding: 32px; min-width: 0; }
 
@@ -103,7 +107,7 @@ body { background: var(--bg); color: var(--text); font-family: 'Open Sans', sans
 /* ── Tables ── */
 .table-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; margin-bottom: 20px; }
 .table-box-header { padding: 16px 20px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
-.table-box-header h3 { font-family: 'Libre Baskerville', serif; font-size: 0.9rem; font-weight: 700; color: var(--accent); }
+.table-box-header h3 { font-family: var(--font-sans); font-size: 0.9rem; font-weight: 700; color: var(--accent); }
 .table-wrap { overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
 th { padding: 10px 16px; text-align: left; font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); border-bottom: 1px solid var(--border); white-space: nowrap; background: var(--surface2); }
@@ -120,7 +124,7 @@ tr:hover td { background: var(--surface2); }
 .same { color: var(--muted); }
 
 /* ── Buttons ── */
-button { border: none; border-radius: 6px; cursor: pointer; font-family: 'Open Sans', sans-serif; font-size: 0.86rem; font-weight: 600; padding: 9px 20px; transition: all 0.15s; letter-spacing: 0.01em; }
+button { border: none; border-radius: 6px; cursor: pointer; font-family: var(--font-sans); font-size: 0.86rem; font-weight: 600; padding: 9px 20px; transition: all 0.15s; letter-spacing: 0.01em; }
 button:active { transform: scale(0.97); }
 .btn-primary { background: var(--accent); color: #fff; }
 .btn-primary:hover { background: #005a48; }
@@ -137,7 +141,7 @@ label.form-label { display: block; font-size: 0.78rem; color: var(--muted); marg
 input[type=text], input[type=password], input[type=number], select {
   background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
   color: var(--text); padding: 9px 12px; font-size: 0.9rem; width: 100%; outline: none;
-  font-family: 'Open Sans', sans-serif; transition: border-color 0.15s;
+  font-family: var(--font-sans); transition: border-color 0.15s;
 }
 input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(0,68,54,0.08); }
 .form-hint { font-size: 0.74rem; color: var(--muted); margin-top: 4px; }
@@ -163,7 +167,7 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
 /* ── Setup Screen ── */
 .setup-wrap { max-width: 600px; margin: 60px auto; }
 .setup-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 36px; box-shadow: 0 2px 12px rgba(0,68,54,0.06); }
-.setup-card h2 { font-family: 'Libre Baskerville', serif; font-size: 1.3rem; font-weight: 700; color: var(--accent); margin-bottom: 6px; }
+.setup-card h2 { font-family: var(--font-sans); font-size: 1.3rem; font-weight: 700; color: var(--accent); margin-bottom: 6px; }
 .setup-card .sub { font-size: 0.84rem; color: var(--muted); margin-bottom: 28px; }
 .step { display: flex; align-items: flex-start; gap: 14px; margin-bottom: 20px; padding-bottom: 20px; border-bottom: 1px solid var(--border); }
 .step:last-of-type { border-bottom: none; }
@@ -194,7 +198,7 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
 .planung-block.warn { border-left-color: var(--warn); }
 .planung-block.ok { border-left-color: var(--success); }
 .planung-block-header { padding: 14px 20px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.planung-block-title { font-family: 'Libre Baskerville', serif; font-size: 0.95rem; font-weight: 700; color: var(--accent); flex: 1; }
+.planung-block-title { font-family: var(--font-sans); font-size: 0.95rem; font-weight: 700; color: var(--accent); flex: 1; }
 .planung-block-nr { font-size: 0.75rem; color: var(--muted); font-weight: 600; }
 .planung-stats { display: flex; gap: 0; background: var(--surface2); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .planung-stat { padding: 10px 20px; border-right: 1px solid var(--border); }
@@ -211,12 +215,12 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
 .filter-bar { display: flex; gap: 10px; margin-bottom: 20px; flex-wrap: wrap; align-items: center; }
 .filter-bar input[type=text] { flex: 1; min-width: 200px; max-width: 360px; }
 .tab-group { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
-.tab-btn { padding: 7px 16px; font-size: 0.8rem; font-weight: 600; cursor: pointer; background: var(--surface); border: none; color: var(--muted); font-family: 'Open Sans', sans-serif; }
+.tab-btn { padding: 7px 16px; font-size: 0.8rem; font-weight: 600; cursor: pointer; background: var(--surface); border: none; color: var(--muted); font-family: var(--font-sans); }
 .tab-btn.active { background: var(--accent); color: #fff; }
 .tab-btn:not(:last-child) { border-right: 1px solid var(--border); }
 
 /* ── Period selector ── */
-.period-select { font-family: 'Open Sans', sans-serif; font-size: 0.8rem; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; }
+.period-select { font-family: var(--font-sans); font-size: 0.8rem; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; }
 
 /* ── KPI row ── */
 .kpi-row { display: flex; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
@@ -227,10 +231,10 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
 .kpi.danger .k-val { color: var(--danger); }
 .kpi.warn .k-val { color: var(--warn); }
 .kpi.success .k-val { color: var(--success); }
-.kpi.accent-bg { background: var(--accent); border-color: var(--accent); }
-.kpi.accent-bg .k-label { color: var(--accent2); }
-.kpi.accent-bg .k-val { color: #fff; }
-.kpi.accent-bg .k-sub { color: rgba(255,255,255,0.6); }
+.kpi.accent-bg { background: var(--surface); border-left: 3px solid var(--accent); }
+.kpi.accent-bg .k-label { color: var(--muted); }
+.kpi.accent-bg .k-val { color: var(--accent); }
+.kpi.accent-bg .k-sub { color: var(--muted); }
 
 .cockpit-row { display: flex; gap: 14px; margin-bottom: 20px; flex-wrap: wrap; }
 .cockpit-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 22px; flex: 1; min-width: 180px; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
@@ -294,7 +298,7 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
 .lager-family.warn     { border-left-color:var(--warn); }
 .lager-family.ok       { border-left-color:var(--success); }
 .lager-family-header { padding:12px 18px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; background:var(--surface2); border-bottom:1px solid var(--border); cursor:pointer; user-select:none; }
-.lager-family-title { font-family:'Libre Baskerville',serif; font-size:0.9rem; font-weight:700; color:var(--accent); flex:1; }
+.lager-family-title { font-family: var(--font-sans); font-size:0.9rem; font-weight:700; color:var(--accent); flex:1; }
 .lager-warehouses { display:grid; grid-template-columns:repeat(3,1fr); border-bottom:1px solid var(--border); }
 .lager-wh { padding:12px 16px; border-right:1px solid var(--border); }
 .lager-wh:last-child { border-right:none; }
@@ -321,7 +325,7 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
 .sync-intro { color:var(--muted); font-size:0.86rem; margin-bottom:20px; max-width:640px; }
 .sync-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:18px; }
 .sync-card { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:18px 20px; display:flex; flex-direction:column; gap:10px; }
-.sync-card-title { font-family:'Libre Baskerville', serif; font-weight:700; color:var(--accent); font-size:0.95rem; }
+.sync-card-title { font-family: var(--font-sans); font-weight:700; color:var(--accent); font-size:0.95rem; }
 .sync-freshness { display:flex; align-items:center; gap:7px; font-size:0.78rem; color:var(--muted); }
 .freshness-dot { width:8px; height:8px; border-radius:50%; background:var(--border); flex-shrink:0; }
 .freshness-dot.fresh { background:var(--success); }
@@ -357,9 +361,9 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
 .wp-tabpanel { display:none; }
 .wp-tabpanel.active { display:block; }
 .wp-section { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); margin-bottom:20px; overflow:hidden; }
-.wp-section-header { padding:12px 20px; background:var(--accent); color:#fff; display:flex; align-items:center; gap:10px; }
+.wp-section-header { padding:12px 20px; background:var(--surface2); color:var(--accent); border-bottom:1px solid var(--border); display:flex; align-items:center; gap:10px; font-weight:700; }
 .wp-section-header h3 { font-size:0.85rem; font-weight:700; letter-spacing:0.04em; margin:0; color:#fff; }
-.wp-section-header .wp-badge { background:rgba(255,255,255,0.2); color:#fff; font-size:0.75rem; font-weight:700; padding:2px 10px; border-radius:20px; }
+.wp-section-header .wp-badge { background:var(--surface); color:var(--accent); border:1px solid var(--border); font-size:0.75rem; font-weight:700; padding:2px 10px; border-radius:20px; }
 .wp-empty { padding:24px; text-align:center; color:var(--muted); font-size:0.85rem; }
 
 /* ── FBA Planung ── */
@@ -587,9 +591,9 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
               <p class="form-hint">Standard-Basis für Verkaufsdaten (im Topbar wählbar)</p>
             </div>
             <div class="form-group">
-              <label class="form-label">Ziel-Reichweite (Monate)</label>
+              <label class="form-label">Ziel-Reichweite (Monate) <span style="color:var(--muted);font-weight:400">— veraltet</span></label>
               <input type="number" id="cfg_months" value="2" min="0.5" max="12" step="0.5" />
-              <p class="form-hint">Ø Monatsabsatz × Ziel-Monate = Mindestbestand</p>
+              <p class="form-hint">Alte Mindestbestandsformel, wird nirgends mehr in der Oberfläche angezeigt — verbindlich sind die Ziel-Reichweiten in Tagen unten.</p>
             </div>
             <div class="form-group">
               <label class="form-label">Standard-Lieferzeit (Wochen)</label>
@@ -3313,7 +3317,7 @@ function renderFbaPlanung(d) {
     <div class="fba-block ${item.status}">
       <div class="fba-block-header">
         <div style="flex:1;min-width:0">
-          <div style="font-family:'Libre Baskerville',serif;font-size:0.95rem;font-weight:700;color:var(--accent);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${item.name.substring(0,65)}</div>
+          <div style="font-family: var(--font-sans);font-size:0.95rem;font-weight:700;color:var(--accent);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${item.name.substring(0,65)}</div>
           <div style="font-size:0.74rem;color:var(--muted);margin-top:2px">${item.skuFba}${item.asin ? ' · ' + item.asin : ''}</div>
         </div>
         ${statusBadge(item.status)}
