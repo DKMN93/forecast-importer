@@ -219,6 +219,23 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
 .kpi.accent-bg .k-val { color: #fff; }
 .kpi.accent-bg .k-sub { color: rgba(255,255,255,0.6); }
 
+.cockpit-row { display: flex; gap: 14px; margin-bottom: 20px; flex-wrap: wrap; }
+.cockpit-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 22px; flex: 1; min-width: 180px; cursor: pointer; transition: border-color 0.15s, box-shadow 0.15s; }
+.cockpit-card:hover { border-color: var(--accent2); box-shadow: 0 2px 10px rgba(0,68,54,0.07); }
+.cockpit-card .cc-label { font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 8px; }
+.cockpit-card .cc-val { font-size: 2.1rem; font-weight: 700; color: var(--accent); line-height: 1; }
+.cockpit-card .cc-sub { font-size: 0.76rem; color: var(--muted); margin-top: 6px; }
+
+.todo-list { display: flex; flex-direction: column; }
+.todo-item { padding: 13px 20px; font-size: 0.85rem; color: var(--text); border-bottom: 1px solid var(--border); cursor: pointer; display: flex; align-items: center; gap: 10px; }
+.todo-item:last-child { border-bottom: none; }
+.todo-item:hover { background: var(--surface2); }
+.todo-item::before { content: '→'; color: var(--accent); font-weight: 700; }
+
+.stats-collapse { margin-top: 8px; }
+.stats-collapse summary { cursor: pointer; font-size: 0.78rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 10px 0; user-select: none; }
+.stats-collapse summary:hover { color: var(--accent); }
+
 /* ── Produktionsklassen ── */
 .klassen-row { display: flex; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
 .klassen-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 18px 22px; flex: 1; min-width: 160px; border-top: 3px solid var(--accent2); }
@@ -323,6 +340,7 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
 .wp-tab.active .wp-tab-badge { background:var(--accent); color:#fff; }
 .wp-tab-badge.urgent { background:rgba(185,64,64,0.15); color:var(--danger); }
 .wp-tab.active .wp-tab-badge.urgent { background:var(--danger); color:#fff; }
+.wp-tab-divider { width:1px; background:var(--border); margin:8px 10px; }
 .wp-tabpanel { display:none; }
 .wp-tabpanel.active { display:block; }
 .wp-section { background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); margin-bottom:20px; overflow:hidden; }
@@ -1185,77 +1203,167 @@ function connectShopify() {
 async function loadDashboard() {
   document.getElementById('dashboardContent').innerHTML = '<div class="loading-overlay"><div class="spinner"></div>Lade Verkaufsdaten…</div>';
   try {
-    dashData = await api('/dashboard?days=' + getPeriodDays());
-    renderDashboard(dashData);
+    // Cockpit-Kennzahlen kommen bewusst aus derselben Quelle wie der Wochenplan
+    // (/wochenplanung) statt aus einer eigenen Dashboard-Formel — Single Source
+    // of Truth (Davids Briefing Abschnitt 15). /dashboard liefert nur noch die
+    // rein historische Absatzstatistik darunter.
+    const [dash, wp, sync] = await Promise.all([
+      api('/dashboard?days=' + getPeriodDays()),
+      api('/wochenplanung?days=' + getPeriodDays()).catch(() => null),
+      api('/sync-status').catch(() => null),
+    ]);
+    dashData = dash;
+    renderDashboard(dash, wp, sync);
     document.getElementById('topbarMeta').textContent = new Date().toLocaleString('de-DE');
   } catch (e) {
     document.getElementById('dashboardContent').innerHTML = '<div style="padding:40px;color:var(--danger)">Fehler: ' + e.message + '</div>';
   }
 }
 
-function renderDashboard(d) {
+function renderCockpit(wp, sync) {
+  if (!wp) return '<div class="banner-outdated">⚠ Wochenplan konnte nicht geladen werden — Kennzahlen unten sind nur die historische Absatzstatistik.</div>';
+  const fmt = v => Number(v).toLocaleString('de');
+  const backlog     = wp.produktionsbacklog || [];
+  const backlogNeu  = backlog.reduce((s, b) => s + b.neuAnzulegenStk, 0);
+  const prio1       = backlog.filter(b => b.prioritaet === 1);
+  const fbaFlat     = wp.families.flatMap(f => f.fbaAll || []);
+  const fbaSofort   = fbaFlat.reduce((s, x) => s + x.sendNow, 0);
+  const fbaNeu      = fbaFlat.reduce((s, x) => s + x.newProd, 0);
+  const demontageFam = wp.families.filter(f => f.einkauf.demontageSaecke > 0 || (f.einkauf.fertigwareDemontage || []).length > 0);
+  const einkaufSaecke = wp.summary.nochKaufenSaecke ?? wp.summary.zuEinkaufenSaecke;
+
+  const cards = `
+    <div class="cockpit-row">
+      <div class="cockpit-card" onclick="jumpToWpTab('backlog')">
+        <div class="cc-label">Produktion</div>
+        <div class="cc-val">${fmt(backlogNeu)}</div>
+        <div class="cc-sub">Beutel · ${backlog.length} Backlog-Positionen</div>
+      </div>
+      <div class="cockpit-card" onclick="jumpToWpTab('einkauf')">
+        <div class="cc-label">Einkauf</div>
+        <div class="cc-val">${fmt(einkaufSaecke)}</div>
+        <div class="cc-sub">Gebinde · ${wp.summary.rohwareDringend} dringend</div>
+      </div>
+      <div class="cockpit-card" onclick="jumpToWpTab('versand')">
+        <div class="cc-label">Amazon FBA</div>
+        <div class="cc-val">${fmt(fbaSofort)}</div>
+        <div class="cc-sub">sofort versendbar · ${fmt(fbaNeu)} nach Produktion</div>
+      </div>
+      <div class="cockpit-card" onclick="jumpToWpTab('backlog')">
+        <div class="cc-label">Offene Kundenbedarfe</div>
+        <div class="cc-val">${prio1.length}</div>
+        <div class="cc-sub">Backlog-Positionen Priorität 1</div>
+      </div>
+    </div>`;
+
+  // "Handlungsbedarf" — nur tatsächliche Aufgaben, maximal 6, keine Warnung
+  // ohne Grund (Davids Grundprinzip: keine Warnungen ohne Handlungsbedarf).
+  const todos = [];
+  if (prio1.length > 0)
+    todos.push({ label: `${prio1.length} konkrete Kundenbedarfe im Produktionsbacklog prüfen`, action: "jumpToWpTab('backlog')" });
+  if (wp.summary.rohwareDringend > 0)
+    todos.push({ label: `Rohstoffeinkauf freigeben — ${wp.summary.rohwareDringend} Familie${wp.summary.rohwareDringend !== 1 ? 'n' : ''} dringend`, action: "jumpToWpTab('einkauf')" });
+  if (wp.summary.fbaDringend > 0)
+    todos.push({ label: `FBA-Nachschub dringend — ${wp.summary.fbaDringend} Artikel`, action: "jumpToWpTab('versand')" });
+  if (demontageFam.length > 0)
+    todos.push({ label: `Demontage vorbereiten — ${demontageFam.length} Familie${demontageFam.length !== 1 ? 'n' : ''} betroffen`, action: "jumpToWpTab('bestand')" });
+  if (wp.summary.ueberfaelligeBestellungen > 0)
+    todos.push({ label: `${wp.summary.ueberfaelligeBestellungen} überfällige Bestellung${wp.summary.ueberfaelligeBestellungen !== 1 ? 'en' : ''} — Lieferant nachfassen`, action: "jumpToWpTab('einkauf')" });
+
+  const staleSources = sync ? sync.sources.filter(s => {
+    if (!s.updatedAt) return true;
+    const days = (Date.now() - new Date(s.updatedAt).getTime()) / 86400000;
+    return ['stock', 'purchaseOrders', 'productionOrders', 'fbaStock', 'fbaShipments'].includes(s.key) && days > 7;
+  }) : [];
+  if (staleSources.length > 0)
+    todos.push({ label: `Datenquelle${staleSources.length !== 1 ? 'n' : ''} aktualisieren — ${staleSources.map(s => SYNC_SOURCES.find(x => x.key === s.key)?.label || s.key).join(', ')} älter als 7 Tage`, action: "showView('sync')" });
+
+  const todoHtml = todos.length
+    ? `<div class="table-box"><div class="table-box-header"><h3>Diese Woche</h3></div>
+        <div class="todo-list">${todos.slice(0, 6).map(t => `<div class="todo-item" onclick="${t.action}">${t.label}</div>`).join('')}</div>
+      </div>`
+    : `<div class="table-box"><div style="padding:24px;text-align:center;color:var(--success)">✓ Keine dringenden Maßnahmen — Wochenplan öffnen für Details.</div></div>`;
+
+  return cards + todoHtml;
+}
+
+function renderDashboard(d, wp, sync) {
   const s   = d.summary;
   const fmt = v => Number(v).toLocaleString('de');
   const html = `
-    <div class="kpi-row">
-      <div class="kpi accent-bg">
-        <div class="k-label">Umsatz</div>
-        <div class="k-val">€ ${fmt(s.totalRevenue)}</div>
-        <div class="k-sub">letzte ${d.period.days} Tage</div>
-      </div>
-      <div class="kpi accent-bg">
-        <div class="k-label">Ø Monatsumsatz</div>
-        <div class="k-val">€ ${fmt(s.avgRevMonth)}</div>
-        <div class="k-sub">${d.period.months} Monate Basis</div>
-      </div>
-      <div class="kpi accent-bg">
-        <div class="k-label">Verkaufte KG</div>
-        <div class="k-val">${fmt(s.totalKg)}</div>
-        <div class="k-sub">Ø ${fmt(s.avgKgMonth)} KG/Monat</div>
-      </div>
-      <div class="kpi accent-bg">
-        <div class="k-label">Verkaufte Beutel</div>
-        <div class="k-val">${s.totalBeutel.toLocaleString('de')}</div>
-        <div class="k-sub">Ø ${s.avgBeutelDay.toLocaleString('de')} Beutel/Tag</div>
-      </div>
-      <div class="kpi">
-        <div class="k-label">Aktive SKUs</div>
-        <div class="k-val">${s.uniqueSkus}</div>
-        <div class="k-sub">mit Verkäufen</div>
-      </div>
-      <div class="kpi">
-        <div class="k-label">Langsamdreher</div>
-        <div class="k-val">${s.deadStockCount}</div>
-        <div class="k-sub">Artikel ohne Verkäufe</div>
-      </div>
-    </div>
+    ${renderCockpit(wp, sync)}
 
-    <div style="display:flex;gap:10px;margin-bottom:20px;flex-wrap:wrap">
+    <div style="display:flex;gap:10px;margin:20px 0;flex-wrap:wrap">
       <button class="btn-primary" onclick="showView('wochen')">→ Wochenplan öffnen</button>
       <button class="btn-ghost" onclick="downloadExcel()">Excel herunterladen</button>
       <button class="btn-ghost" onclick="downloadCsv()">MRPeasy Import CSV</button>
     </div>
 
-    <div class="charts-row">
-      <div class="chart-box">
-        <h3>Wöchentlicher Umsatz & KG-Verlauf</h3>
-        <div class="chart-wrap"><canvas id="weeklyChart"></canvas></div>
+    <details class="stats-collapse">
+      <summary>Absatzstatistik (letzte ${d.period.days} Tage)</summary>
+      <div class="kpi-row" style="margin-top:16px">
+        <div class="kpi accent-bg">
+          <div class="k-label">Umsatz</div>
+          <div class="k-val">€ ${fmt(s.totalRevenue)}</div>
+          <div class="k-sub">letzte ${d.period.days} Tage</div>
+        </div>
+        <div class="kpi accent-bg">
+          <div class="k-label">Ø Monatsumsatz</div>
+          <div class="k-val">€ ${fmt(s.avgRevMonth)}</div>
+          <div class="k-sub">${d.period.months} Monate Basis</div>
+        </div>
+        <div class="kpi accent-bg">
+          <div class="k-label">Verkaufte KG</div>
+          <div class="k-val">${fmt(s.totalKg)}</div>
+          <div class="k-sub">Ø ${fmt(s.avgKgMonth)} KG/Monat</div>
+        </div>
+        <div class="kpi accent-bg">
+          <div class="k-label">Verkaufte Beutel</div>
+          <div class="k-val">${s.totalBeutel.toLocaleString('de')}</div>
+          <div class="k-sub">Ø ${s.avgBeutelDay.toLocaleString('de')} Beutel/Tag</div>
+        </div>
+        <div class="kpi">
+          <div class="k-label">Aktive SKUs</div>
+          <div class="k-val">${s.uniqueSkus}</div>
+          <div class="k-sub">mit Verkäufen</div>
+        </div>
+        <div class="kpi">
+          <div class="k-label">Langsamdreher</div>
+          <div class="k-val">${s.deadStockCount}</div>
+          <div class="k-sub">Artikel ohne Verkäufe</div>
+        </div>
       </div>
-      <div class="chart-box">
-        <h3>Top 10 SKUs nach KG</h3>
-        <div class="chart-wrap"><canvas id="topSkuChart"></canvas></div>
+
+      <div class="charts-row">
+        <div class="chart-box">
+          <h3>Wöchentlicher Umsatz & KG-Verlauf</h3>
+          <div class="chart-wrap"><canvas id="weeklyChart"></canvas></div>
+        </div>
+        <div class="chart-box">
+          <h3>Top 10 SKUs nach KG</h3>
+          <div class="chart-wrap"><canvas id="topSkuChart"></canvas></div>
+        </div>
       </div>
-    </div>
 
-    ${renderTopSkusTable(d.topByKg)}
+      ${renderTopSkusTable(d.topByKg)}
 
-    ${d.deadStock.length ? renderDeadStock(d.deadStock, d.summary.deadStockTarget) : ''}
+      ${d.deadStock.length ? renderDeadStock(d.deadStock, d.summary.deadStockTarget) : ''}
+    </details>
   `;
   document.getElementById('dashboardContent').innerHTML = html;
-  requestAnimationFrame(() => {
-    renderWeeklyChart(d.weeklySummary);
-    renderTopSkuChart(d.topByKg);
-  });
+  // Charts liegen in einem <details>, das standardmäßig zu ist — ein verstecktes
+  // Canvas hat Breite/Höhe 0, deshalb erst beim Aufklappen rendern (und bei
+  // jedem erneuten Aufklappen, renderWeeklyChart/renderTopSkuChart zerstören
+  // die alte Chart-Instanz vorher selbst, ist also günstig genug).
+  const statsDetails = document.querySelector('.stats-collapse');
+  if (statsDetails) {
+    statsDetails.addEventListener('toggle', () => {
+      if (statsDetails.open) {
+        renderWeeklyChart(d.weeklySummary);
+        renderTopSkuChart(d.topByKg);
+      }
+    });
+  }
 }
 
 function renderProduktionsklassen(klassen) {
@@ -2284,32 +2392,36 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
   const zuVersendenF      = fbaEntries.reduce((sum, e) => sum + e.fba.sendNow, 0);
   const zuProduzierenFbaF = fbaEntries.reduce((sum, e) => sum + e.fba.newProd, 0);
   const zuProduzierenFbmF = fbmLines.reduce((sum, p) => sum + p.prodNeed, 0);
+  const backlogNeuStk  = (d.produktionsbacklog || []).reduce((sum, b) => sum + b.neuAnzulegenStk, 0);
+  const demontageFam   = d.families.filter(f => f.einkauf.demontageSaecke > 0 || (f.einkauf.fertigwareDemontage || []).length > 0);
+  // Fünf operative Kennzahlen (Davids Briefing 6.2) — nur tatsächliche Maßnahmen,
+  // kein theoretischer FBM-Bedarf (der steht nur noch im Analysen-Tab).
   const summaryCards = `
     <div class="kpi-row" style="margin-bottom:20px">
+      <div class="kpi ${backlogNeuStk > 0 ? 'warn' : 'success'}">
+        <div class="k-label">Produktionsbacklog</div>
+        <div class="k-val">${fmt(backlogNeuStk)}</div>
+        <div class="k-sub">Stk. neu anzulegen · ${(d.produktionsbacklog || []).length} Positionen</div>
+      </div>
+      <div class="kpi ${s.nochKaufenSaecke > 0 ? 'danger' : s.zuEinkaufenSaecke > 0 ? 'warn' : 'success'}">
+        <div class="k-label">Einkauf</div>
+        <div class="k-val">${fmt(s.nochKaufenSaecke ?? s.zuEinkaufenSaecke)}</div>
+        <div class="k-sub">Säcke · ${s.imZulaufKg > 0 ? fmt(s.imZulaufKg) + ' KG im Zulauf' : fmt(s.zuEinkaufenKg) + ' KG Bedarf'}</div>
+      </div>
       <div class="kpi ${zuVersendenF > 0 ? 'warn' : ''}">
-        <div class="k-label">Zu versenden</div>
+        <div class="k-label">FBA sofort versendbar</div>
         <div class="k-val">${fmt(zuVersendenF)}</div>
         <div class="k-sub">Stk. an Amazon</div>
       </div>
       <div class="kpi ${zuProduzierenFbaF > 0 ? 'danger' : 'success'}">
-        <div class="k-label">Produzieren FBA</div>
+        <div class="k-label">FBA nach Produktion</div>
         <div class="k-val">${fmt(zuProduzierenFbaF)}</div>
-        <div class="k-sub">Stk. für Amazon</div>
+        <div class="k-sub">Stk. erst nach Neuproduktion versendbar</div>
       </div>
-      <div class="kpi ${zuProduzierenFbmF > 0 ? 'warn' : 'success'}">
-        <div class="k-label">Produzieren FBM (theoretisch)</div>
-        <div class="k-val">${fmt(zuProduzierenFbmF)}</div>
-        <div class="k-sub">Stk. für MAIN Lager — siehe Produktionsbacklog für den Arbeitsauftrag</div>
-      </div>
-      <div class="kpi ${s.nochKaufenSaecke > 0 ? 'danger' : s.zuEinkaufenSaecke > 0 ? 'warn' : 'success'}">
-        <div class="k-label">Noch zu kaufen</div>
-        <div class="k-val">${fmt(s.nochKaufenSaecke ?? s.zuEinkaufenSaecke)}</div>
-        <div class="k-sub">${s.imZulaufKg > 0 ? fmt(s.imZulaufKg) + ' KG im Zulauf' : fmt(s.zuEinkaufenKg) + ' KG Bedarf'}</div>
-      </div>
-      <div class="kpi">
-        <div class="k-label">Familien mit Bedarf</div>
-        <div class="k-val">${s.familienMitBedarf}</div>
-        <div class="k-sub">von ${d.families.length} Familien</div>
+      <div class="kpi ${demontageFam.length > 0 ? 'warn' : 'success'}">
+        <div class="k-label">Demontagen nötig</div>
+        <div class="k-val">${demontageFam.length}</div>
+        <div class="k-sub">Familien betroffen</div>
       </div>
     </div>`;
 
@@ -2412,10 +2524,10 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
         <td>${b.familyKey}</td>
         <td style="font-size:0.78rem;color:var(--muted)">${b.rohwareName}</td>
         <td><strong>${b.sku}</strong></td>
-        <td style="text-align:right">${fmt(b.menge)}</td>
+        <td style="text-align:right;${b.neuAnzulegenStk > 0 ? 'color:var(--danger);font-weight:700' : ''}">${b.neuAnzulegenStk > 0 ? fmt(b.neuAnzulegenStk) : '—'}</td>
+        <td style="text-align:right;color:var(--muted)">${b.bereitsOffenStk > 0 ? fmt(b.bereitsOffenStk) + '<div style="font-size:0.68rem">' + b.offeneMoNummern.join(', ') + '</div>' : '—'}</td>
         <td style="text-align:right">${b.fuellstunden != null ? b.fuellstunden.toLocaleString('de', {minimumFractionDigits:1, maximumFractionDigits:1}) + ' Std.' : '—'}</td>
         <td>${b.zweck}</td>
-        <td><span class="badge badge-muted">${b.herkunft}</span></td>
       </tr>`;
     });
     sectionBacklog = `
@@ -2431,9 +2543,10 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
       <div class="table-wrap"><table>
         <thead><tr>
           <th>Familie</th><th>Rohware</th><th>SKU</th>
-          <th style="text-align:right">Menge</th>
+          <th style="text-align:right">Neu anzulegen (Stk.)</th>
+          <th style="text-align:right">Bereits offen (nicht neu anlegen!)</th>
           <th style="text-align:right">Füllstunden</th>
-          <th>Zweck</th><th>Herkunft</th>
+          <th>Zweck</th>
         </tr></thead>
         <tbody>${backlogRows}</tbody>
       </table></div>
@@ -2718,27 +2831,38 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
     </div>`;
   }
 
-  // ── Tabs: upstream → downstream (Einkauf zuerst — hier beginnt der Bedarf,
-  // alles danach ist Folge davon), feste Reihenfolge, Buyback/MHD-Extend/
-  // Abschreiben am Ende (eigener Rhythmus, kein wöchentlicher Handlungsbedarf
-  // wie die anderen — reine Bestandshygiene). Umlagerung entfällt: ohne
-  // Transit-/Zwischenlager gibt es keinen eigenen Umlagerungsschritt mehr,
-  // Versand und Produktion FBA sind zu einem Tab zusammengelegt.
-  const wpTabs = [
-    { key: 'backlog',     label: 'Produktionsbacklog', icon: '🗂️', content: sectionBacklog, count: backlog.length, urgent: backlog.some(b => b.prioritaet <= 2) },
-    { key: 'einkauf',     label: 'Einkauf',           icon: '🛒', content: section4,  count: kaufenFam.length,    urgent: d.summary.rohwareDringend > 0 },
-    { key: 'prod-main',   label: 'Produktion Main',   icon: '📦', content: section3,  count: fbmLines.length },
-    { key: 'versand',     label: 'Versand & Produktion FBA', icon: '✈️', content: section1, count: fbaVersand.length, urgent: d.summary.fbaDringend > 0 },
-    { key: 'buyback',     label: 'Buyback',           icon: '♻️', content: section6,  count: buyback?.candidates?.length || 0 },
-    { key: 'mhd-extend',  label: 'MHD Extend',        icon: '🏷️', content: section8,  count: mhdExtend?.items?.length || 0,   urgent: (mhdExtend?.items?.length || 0) > 0 },
-    { key: 'abschreiben', label: 'Abschreiben',       icon: '🗑️', content: section7,  count: abschreiben?.items?.length || 0, urgent: (abschreiben?.items?.length || 0) > 0 },
-  ];
+  // ── Tabs: 4 primäre Arbeits-Tabs (Davids Briefing 6.3) + 1 sekundärer
+  // "Analysen"-Tab. Bestandsmaßnahmen fasst Buyback/MHD-Extend/Abschreiben
+  // zusammen (eigener Rhythmus, reine Bestandshygiene, kein wöchentlicher
+  // Produktions-/Einkaufs-Handlungsbedarf wie die anderen drei). "Produktion
+  // Main" (theoretischer FBM-Bedarf) ist kein Arbeitsauftrag und wandert
+  // deshalb in Analysen statt gleichrangig neben dem Produktionsbacklog zu
+  // stehen. Umlagerung entfällt: ohne Transit-/Zwischenlager gibt es keinen
+  // eigenen Umlagerungsschritt mehr, Versand und Produktion FBA sind zu
+  // einem Tab zusammengelegt.
+  const bestandsmassnahmenContent = section6 + section8 + section7;
+  const bestandsmassnahmenCount = (buyback?.candidates?.length || 0) + (mhdExtend?.items?.length || 0) + (abschreiben?.items?.length || 0);
+  const bestandsmassnahmenUrgent = (mhdExtend?.items?.length || 0) > 0 || (abschreiben?.items?.length || 0) > 0;
 
-  const tabBar = wpTabs.map((t, i) => `
+  const wpTabsPrimary = [
+    { key: 'backlog',     label: 'Produktion',        icon: '🗂️', content: sectionBacklog, count: backlog.length, urgent: backlog.some(b => b.prioritaet <= 2) },
+    { key: 'einkauf',     label: 'Einkauf',           icon: '🛒', content: section4,  count: kaufenFam.length,    urgent: d.summary.rohwareDringend > 0 },
+    { key: 'versand',     label: 'Amazon FBA',        icon: '✈️', content: section1, count: fbaVersand.length, urgent: d.summary.fbaDringend > 0 },
+    { key: 'bestand',     label: 'Bestandsmaßnahmen', icon: '🧰', content: bestandsmassnahmenContent, count: bestandsmassnahmenCount, urgent: bestandsmassnahmenUrgent },
+  ];
+  const wpTabsSecondary = [
+    { key: 'prod-main',   label: 'Analysen',          icon: '📊', content: section3,  count: fbmLines.length },
+  ];
+  const wpTabs = [...wpTabsPrimary, ...wpTabsSecondary];
+
+  const tabBarItem = (t, i) => `
     <div class="wp-tab${i === 0 ? ' active' : ''}" data-wptab="${t.key}" onclick="switchWpTab('${t.key}')">
       <span>${t.icon}</span> ${t.label}
       <span class="wp-tab-badge${t.urgent ? ' urgent' : ''}">${t.count}</span>
-    </div>`).join('');
+    </div>`;
+  const tabBar = wpTabsPrimary.map((t, i) => tabBarItem(t, i)).join('')
+    + '<div class="wp-tab-divider"></div>'
+    + wpTabsSecondary.map(t => tabBarItem({ ...t }, -1)).join('');
 
   const tabPanels = wpTabs.map((t, i) => `
     <div class="wp-tabpanel${i === 0 ? ' active' : ''}" id="wptab-${t.key}">${t.content}</div>`).join('');
