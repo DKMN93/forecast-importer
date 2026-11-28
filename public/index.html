@@ -63,6 +63,19 @@ body { background: var(--bg); color: var(--text); font-family: 'Open Sans', sans
 .explorer-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .explorer-panel { display: none; }
 .explorer-panel.active { display: block; }
+.explorer-row { cursor: pointer; }
+.explorer-row:hover { background: var(--surface2); }
+.explorer-detail-row td { padding: 0; background: var(--surface2); }
+.explorer-detail { display: flex; gap: 0; padding: 18px 20px; flex-wrap: wrap; }
+.explorer-detail-col { flex: 1; min-width: 220px; padding: 0 20px; border-left: 1px solid var(--border); }
+.explorer-detail-col:first-child { border-left: none; padding-left: 0; }
+.explorer-detail-title { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 10px; }
+.explorer-mini-table { width: 100%; font-size: 0.78rem; border-collapse: collapse; }
+.explorer-mini-table th { text-align: left; font-weight: 600; color: var(--muted); font-size: 0.68rem; text-transform: uppercase; padding: 4px 6px; border-bottom: 1px solid var(--border); }
+.explorer-mini-table td { padding: 5px 6px; border-bottom: 1px solid var(--border); }
+.explorer-massnahmen { list-style: none; padding: 0; margin: 0; font-size: 0.82rem; }
+.explorer-massnahmen li { padding: 7px 0; border-bottom: 1px solid var(--border); }
+.explorer-massnahmen li:last-child { border-bottom: none; }
 .banner-outdated { background: rgba(217,119,6,0.08); border: 1px solid rgba(217,119,6,0.3); color: var(--warn); border-radius: var(--radius); padding: 10px 16px; font-size: 0.82rem; margin-bottom: 16px; }
 .banner-outdated a { color: var(--accent); font-weight: 600; }
 
@@ -514,50 +527,23 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
       </div>
     </div>
 
-    <!-- ─── ARTIKEL & BESTÄNDE (zusammengeführt: Alle SKUs, Planung, Artikel, Lagerübersicht, FBA Planung, Aktive Artikel) ─── -->
+    <!-- ─── ARTIKEL & BESTÄNDE: ein Explorer (Rohstofffamilien, Standardansicht + Einzelartikel), ─── -->
+    <!-- ersetzt die 6 früheren Einzelseiten Alle SKUs/Planung/Artikel/Lagerübersicht/FBA Planung/Aktive Artikel -->
     <div class="view" id="view-explorer">
       <div class="explorer-tabs">
-        <div class="explorer-tab active" data-tab="skumain" onclick="showExplorerTab('skumain')">Alle SKUs</div>
-        <div class="explorer-tab" data-tab="planung" onclick="showExplorerTab('planung')">Planung</div>
-        <div class="explorer-tab" data-tab="artikel" onclick="showExplorerTab('artikel')">Artikel</div>
-        <div class="explorer-tab" data-tab="lager" onclick="showExplorerTab('lager')">Lagerübersicht</div>
-        <div class="explorer-tab" data-tab="fba" onclick="showExplorerTab('fba')">FBA Planung</div>
-        <div class="explorer-tab" data-tab="aktiv" onclick="showExplorerTab('aktiv')">Aktive Artikel</div>
+        <div class="explorer-tab active" data-tab="familien" onclick="showExplorerTab('familien')">Rohstofffamilien</div>
+        <div class="explorer-tab" data-tab="skumain" onclick="showExplorerTab('skumain')">Einzelartikel / SKUs</div>
       </div>
 
-      <div class="explorer-panel active" id="view-skumain">
+      <div class="explorer-panel active" id="view-familien">
+        <div id="familienContent">
+          <div class="loading-overlay"><div class="spinner"></div>Lade Rohstofffamilien…</div>
+        </div>
+      </div>
+
+      <div class="explorer-panel" id="view-skumain">
         <div id="skuMainContent">
           <div class="loading-overlay"><div class="spinner"></div>Lade SKU-Übersicht…</div>
-        </div>
-      </div>
-
-      <div class="explorer-panel" id="view-planung">
-        <div id="planungContent">
-          <div class="loading-overlay"><div class="spinner"></div>Lade Planungsdaten…</div>
-        </div>
-      </div>
-
-      <div class="explorer-panel" id="view-artikel">
-        <div id="artikelContent">
-          <div class="loading-overlay"><div class="spinner"></div>Lade Artikeldaten…</div>
-        </div>
-      </div>
-
-      <div class="explorer-panel" id="view-lager">
-        <div id="lagerContent">
-          <div class="loading-overlay"><div class="spinner"></div>Lade Lagerübersicht…</div>
-        </div>
-      </div>
-
-      <div class="explorer-panel" id="view-fba">
-        <div id="fbaContent">
-          <div class="loading-overlay"><div class="spinner"></div>Lade FBA Planungsdaten…</div>
-        </div>
-      </div>
-
-      <div class="explorer-panel" id="view-aktiv">
-        <div id="aktivContent">
-          <div class="loading-overlay"><div class="spinner"></div>Lade Aktive Artikel…</div>
         </div>
       </div>
     </div>
@@ -746,9 +732,8 @@ const viewTitles = {
   setup: 'Einrichtung', dashboard: 'Übersicht',
   sync: 'Datenimport',
   wochen: 'Wochenplan',
-  skumain: 'Alle SKUs',
-  planung: 'Planung', artikel: 'Artikel & Mindestbestände',
-  lager: 'Lagerübersicht', fba: 'FBA Wochenplanung', aktiv: 'Aktive Artikel',
+  familien: 'Rohstofffamilien',
+  skumain: 'Einzelartikel / SKUs',
   log: 'Update-Protokoll', settings: 'Einstellungen', inventur: 'Inventur'
 };
 
@@ -762,10 +747,11 @@ function closeSidebar() {
   document.getElementById('sidebarOverlay').classList.remove('show');
 }
 
-// "Artikel & Bestände" fasst 6 historisch separate Views als Tabs zusammen (UI-Refactoring Phase 1).
-// Fachliche Berechnungen in den jeweiligen render*()/load*()-Funktionen bleiben dabei unverändert.
-const EXPLORER_VIEWS = ['skumain', 'planung', 'artikel', 'lager', 'fba', 'aktiv'];
-let currentExplorerTab = 'skumain';
+// "Artikel & Bestände" ist ein Explorer mit 2 Ansichten: Rohstofffamilien
+// (Standard, Phase 3) und Einzelartikel/SKUs (bestehende "Alle SKUs"-Logik,
+// unverändert übernommen). Ersetzt die 6 Einzelseiten aus Phase 1.
+const EXPLORER_VIEWS = ['familien', 'skumain'];
+let currentExplorerTab = 'familien';
 
 function showView(name) {
   if (name === 'explorer') name = currentExplorerTab; // Hauptnav-Klick -> letzten Subtab zeigen
@@ -806,12 +792,8 @@ function showExplorerTab(name) {
   document.querySelector('.explorer-tab[data-tab="' + name + '"]')?.classList.add('active');
   document.getElementById('viewTitle').textContent = viewTitles[name] || name;
 
-  if (name === 'skumain') return loadSkuMain();
-  if (name === 'planung') return loadPlanung();
-  if (name === 'artikel') return loadArtikel();
-  if (name === 'lager')   return loadLagerbestand();
-  if (name === 'fba')     return loadFbaPlanung();
-  if (name === 'aktiv')   return loadAktiveArtikel();
+  if (name === 'familien') return loadExplorerFamilien();
+  if (name === 'skumain')  return loadSkuMain();
   return Promise.resolve();
 }
 
@@ -2884,6 +2866,250 @@ async function jumpToWpTab(tabKey) {
   document.querySelector('.wp-tabs')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
+// ─── Rohstofffamilien-Explorer (Standardansicht von "Artikel & Bestände") ──────
+// Einzige Datenquelle: /wochenplanung (dieselbe wie der Wochenplan) + /lagerbestand
+// nur für die Nachfrage-Aufschlüsselung je Bundle (Detailinformation, Davids
+// Briefing 7.6 — bewusst nicht als eigene Statuslogik verwendet). Kein neuer
+// Server-Endpunkt, keine zweite Berechnung von Bestand/Status/Reichweite.
+let explorerWp = null, explorerLager = null, explorerMhd = null, explorerAbschreiben = null;
+const explorerExpanded = new Set();
+const explorerFilter = { q: '', chip: 'alle' };
+
+async function loadExplorerFamilien() {
+  document.getElementById('familienContent').innerHTML = '<div class="loading-overlay"><div class="spinner"></div>Lade Rohstofffamilien…</div>';
+  try {
+    const [wp, lager, mhd, abschreiben] = await Promise.all([
+      api('/wochenplanung?days=' + getPeriodDays()),
+      api('/lagerbestand?days=' + getPeriodDays()).catch(() => null),
+      api('/mhd-extend').catch(() => null),
+      api('/abschreiben').catch(() => null),
+    ]);
+    explorerWp = wp; explorerLager = lager; explorerMhd = mhd; explorerAbschreiben = abschreiben;
+    renderExplorerFamilien();
+    document.getElementById('topbarMeta').textContent = new Date().toLocaleString('de-DE');
+  } catch (e) {
+    document.getElementById('familienContent').innerHTML = '<div style="padding:40px;color:var(--danger)">Fehler: ' + e.message + '</div>';
+  }
+}
+
+function explorerFamilySkuSet(f) {
+  const set = new Set();
+  if (f.sack9Sku) set.add(f.sack9Sku);
+  if (f.rohwareNr) set.add(f.rohwareNr);
+  (f.fbmProduction || []).forEach(p => set.add(p.sku));
+  (f.fbaAll || []).forEach(x => set.add(x.skuBase));
+  return set;
+}
+
+// Statuslogik fürs In-Time-Produktionsmodell (Briefing 7.7): Nullbestand bei
+// Ad-hoc-Artikeln ist normal und löst keinen Status aus, nur konkrete
+// Kriterien (Rohware unter Ziel-Reichweite, Schnelldreher kritisch, FBA
+// dringend) zählen.
+function explorerFamilyStatus(f, targetWeeks) {
+  const fbaUrgent   = (f.fbaAll || []).some(x => x.urgent);
+  const fbmKritisch = (f.fbmProduction || []).some(p => p.isActiveStock && p.reichweiteWochen !== null && p.reichweiteWochen < targetWeeks * 0.5);
+  if (f.einkauf.rohwareUrgent || fbaUrgent || fbmKritisch) return 'kritisch';
+  const fbmWarn = (f.fbmProduction || []).some(p => p.isActiveStock && p.reichweiteWochen !== null && p.reichweiteWochen < targetWeeks);
+  const fbaWarn = (f.fbaAll || []).some(x => x.fbaDaysLeft !== null && x.fbaDaysLeft < 42);
+  if (f.einkauf.poolEmpty || fbmWarn || fbaWarn) return 'warn';
+  return 'ok';
+}
+
+function setExplorerChip(key) { explorerFilter.chip = key; renderExplorerFamilien(); }
+function setExplorerSearch(val) { explorerFilter.q = val; renderExplorerFamilien(); }
+function toggleExplorerFamily(key) {
+  if (explorerExpanded.has(key)) explorerExpanded.delete(key); else explorerExpanded.add(key);
+  renderExplorerFamilien();
+}
+
+function renderExplorerFamilien() {
+  const wp = explorerWp;
+  if (!wp) return;
+  const fmt   = v => v != null ? Number(v).toLocaleString('de') : '—';
+  const fmtKg = v => v != null ? Number(v).toLocaleString('de', {minimumFractionDigits:1, maximumFractionDigits:1}) : '—';
+
+  const mhdSkus         = new Set((explorerMhd?.items || []).map(it => it.sku));
+  const abschreibenSkus = new Set((explorerAbschreiben?.items || []).map(it => it.sku));
+
+  const enriched = wp.families.map(f => {
+    const skuSet           = explorerFamilySkuSet(f);
+    const status            = explorerFamilyStatus(f, wp.period.targetWeeks);
+    const tierSchnelldreher = (f.fbmProduction || []).some(p => p.isActiveStock);
+    const tierAdhoc         = (f.fbmProduction || []).some(p => !p.isActiveStock && p.velocityPW > 0);
+    const hasFba            = (f.fbaAll || []).length > 0;
+    const ueberbestand      = f.einkauf.demontageSaecke > 0 || (f.einkauf.fertigwareDemontage || []).length > 0;
+    const hasMhd            = [...skuSet].some(sku => mhdSkus.has(sku) || abschreibenSkus.has(sku));
+    const fertigwareStk     = (f.fbmProduction || []).reduce((s, p) => s + (p.current || 0), 0);
+    const fbaStk            = (f.fbaAll || []).reduce((s, x) => s + (x.fbaStock || 0), 0);
+    return { f, status, tierSchnelldreher, tierAdhoc, hasFba, ueberbestand, hasMhd, fertigwareStk, fbaStk, skuSet };
+  });
+
+  let rows = enriched;
+  const chip = explorerFilter.chip;
+  if (chip === 'handlungsbedarf')  rows = rows.filter(r => r.status !== 'ok');
+  else if (chip === 'schnelldreher') rows = rows.filter(r => r.tierSchnelldreher);
+  else if (chip === 'adhoc')         rows = rows.filter(r => r.tierAdhoc);
+  else if (chip === 'fba')           rows = rows.filter(r => r.hasFba);
+  else if (chip === 'ueberbestand')  rows = rows.filter(r => r.ueberbestand);
+  else if (chip === 'mhd')           rows = rows.filter(r => r.hasMhd);
+
+  const q = explorerFilter.q.trim().toLowerCase();
+  if (q) rows = rows.filter(r => {
+    const f = r.f;
+    return f.familyKey.toLowerCase().includes(q) || f.rohwareName.toLowerCase().includes(q)
+      || f.rohwareNr.toLowerCase().includes(q) || [...r.skuSet].some(s => s.toLowerCase().includes(q));
+  });
+
+  const chipDefs = [
+    ['alle', 'Alle'], ['handlungsbedarf', 'Handlungsbedarf'], ['schnelldreher', 'Schnelldreher'],
+    ['adhoc', 'Ad hoc'], ['fba', 'FBA'], ['ueberbestand', 'Überbestand'], ['mhd', 'MHD'],
+  ];
+  const chips = chipDefs.map(([key, label]) =>
+    `<div class="sku-chip${explorerFilter.chip === key ? ' active' : ''}" onclick="setExplorerChip('${key}')">${label}</div>`).join('');
+
+  const statusBadge = s => s === 'kritisch' ? '<span class="badge badge-danger">KRITISCH</span>'
+    : s === 'warn' ? '<span class="badge badge-warn">WARNUNG</span>' : '<span class="badge badge-ok">OK</span>';
+
+  const tableRows = rows.map(r => {
+    const f = r.f;
+    const expanded = explorerExpanded.has(f.familyKey);
+    const lagerFam = explorerLager?.families?.find(lf => lf.familyKey === f.familyKey) || null;
+    return `
+    <tr class="explorer-row" onclick="toggleExplorerFamily('${f.familyKey}')">
+      <td style="width:18px;color:var(--muted)">${expanded ? '▾' : '▸'}</td>
+      <td><strong>${f.rohwareName}</strong><div style="font-size:0.72rem;color:var(--muted)">${f.familyKey} · ${f.rohwareNr}</div></td>
+      <td style="text-align:right">${fmtKg(f.rawKg)} KG</td>
+      <td style="text-align:right">${fmt(f.sack9Stock)} Säcke</td>
+      <td style="text-align:right">${fmt(r.fertigwareStk)} Stk.</td>
+      <td style="text-align:right">${r.hasFba ? fmt(r.fbaStk) + ' Stk.' : '—'}</td>
+      <td style="text-align:right">${f.einkauf.incomingKg > 0 ? fmtKg(f.einkauf.incomingKg) + ' KG' : '—'}</td>
+      <td style="text-align:right">${f.einkauf.totalProdKg > 0 ? fmtKg(f.einkauf.totalProdKg) + ' KG/Wo' : '—'}</td>
+      <td>${statusBadge(r.status)}</td>
+    </tr>${expanded ? `<tr class="explorer-detail-row"><td colspan="9">${buildExplorerFamilyDetail(f, lagerFam)}</td></tr>` : ''}`;
+  }).join('');
+
+  document.getElementById('familienContent').innerHTML = `
+    <div class="table-box" style="padding:16px 20px;margin-bottom:16px">
+      <div style="display:flex;flex-wrap:wrap;gap:16px;align-items:center">
+        <input type="text" placeholder="Familie, Rohstoffnummer oder SKU suchen…" value="${escHtml(explorerFilter.q)}" oninput="setExplorerSearch(this.value)" style="max-width:280px">
+        <button class="btn-ghost btn-sm" onclick="loadExplorerFamilien()" style="margin-left:auto">↻</button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:12px">${chips}</div>
+    </div>
+    <div class="table-box">
+      <div class="table-box-header"><h3>Rohstofffamilien</h3><span style="font-size:0.78rem;color:var(--muted)">${rows.length} von ${wp.families.length}</span></div>
+      <div class="table-wrap"><table>
+        <thead><tr>
+          <th></th><th>Rohstofffamilie</th>
+          <th style="text-align:right">Lose Rohware</th>
+          <th style="text-align:right">Geschl. Gebinde</th>
+          <th style="text-align:right">Fertigware</th>
+          <th style="text-align:right">FBA</th>
+          <th style="text-align:right">Zulauf</th>
+          <th style="text-align:right">Nachfrage</th>
+          <th>Status</th>
+        </tr></thead>
+        <tbody>${tableRows || '<tr><td colspan="9" class="wp-empty">Keine Familie für diesen Filter.</td></tr>'}</tbody>
+      </table></div>
+    </div>`;
+}
+
+function buildExplorerDemandMatrix(fam) {
+  const fmtF = (v, dec=1) => v != null ? Number(v).toLocaleString('de', {minimumFractionDigits:dec,maximumFractionDigits:dec}) : '—';
+  const dem = fam.demand;
+  if (!dem || (!dem.hasDemand && !(dem.fbaPerWeek > 0))) return '<div style="color:var(--muted);font-size:0.82rem">Kein Absatz im Zeitraum.</div>';
+
+  const bundleRowsHtml = (dem.fbmBundles || []).map(b => {
+    const share = dem.totalPerWeek > 0 ? Math.round(b.baseUnitsPW / dem.totalPerWeek * 100) : 0;
+    return `<div class="demand-row">
+      <span class="demand-source" style="color:var(--muted);padding-left:12px">Bundle ${b.factor}er <span style="font-size:0.72rem">(${b.originalSku})</span></span>
+      <span class="demand-val">${fmtF(b.bundleSalesPW)} × ${b.factor} =</span>
+      <span class="demand-val">${fmtF(b.baseUnitsPW)} /Wo</span>
+      <span class="demand-share" style="color:var(--muted)">${share}%</span>
+    </div>`;
+  }).join('');
+  const fbmDirectShare = dem.totalPerWeek > 0 ? Math.round(dem.fbmDirect / dem.totalPerWeek * 100) : 0;
+
+  return `
+    <div class="demand-matrix">
+      <div class="demand-row">
+        <span class="demand-source">FBM direkt <span style="font-size:0.72rem;color:var(--muted)">(${fam.primarySku})</span></span>
+        <span class="demand-val"></span>
+        <span class="demand-val">${fmtF(dem.fbmDirect)} /Wo</span>
+        <span class="demand-share">${fbmDirectShare}%</span>
+      </div>
+      ${bundleRowsHtml}
+      ${(dem.fbmBundles || []).length ? `<div class="demand-row subtotal">
+        <span class="demand-source" style="font-weight:600">FBM gesamt</span><span class="demand-val"></span>
+        <span class="demand-val" style="color:var(--accent)">${fmtF(dem.fbmTotal)} /Wo</span><span class="demand-share">${dem.fbmShare}%</span>
+      </div>` : ''}
+      ${fam.stock?.fba ? `<div class="demand-row fba-row">
+        <span class="demand-source">Amazon FBA <span style="font-size:0.72rem;color:var(--muted)">(${fam.fbaSku})</span></span><span class="demand-val"></span>
+        <span class="demand-val">${fmtF(dem.fbaPerWeek)} /Wo</span><span class="demand-share">${dem.fbaShare}%</span>
+      </div>` : ''}
+      <div class="demand-row grand-total">
+        <span class="demand-source">Gesamt Bedarf</span><span class="demand-val"></span>
+        <span class="demand-val">${fmtF(dem.totalPerWeek)} /Wo</span><span class="demand-share">100%</span>
+      </div>
+    </div>`;
+}
+
+function buildExplorerFamilyDetail(f, lagerFam) {
+  const fmt   = v => v != null ? Number(v).toLocaleString('de') : '—';
+  const fmtKg = v => v != null ? Number(v).toLocaleString('de', {minimumFractionDigits:1, maximumFractionDigits:1}) : '—';
+
+  const fbmRows = (f.fbmProduction || []).map(p => `
+    <tr>
+      <td><strong>${p.sku}</strong>${!p.isActiveStock ? ' <span class="badge badge-muted" style="font-size:0.65rem">Ad-hoc</span>' : ''}</td>
+      <td style="text-align:right">${fmt(p.current)}</td>
+      <td style="text-align:right">${p.velocityPW > 0 ? p.velocityPW.toLocaleString('de',{minimumFractionDigits:1,maximumFractionDigits:1}) : '—'}</td>
+      <td style="text-align:right">${fmt(p.target)}</td>
+      <td style="text-align:right">${p.reichweiteWochen !== null ? p.reichweiteWochen.toLocaleString('de',{minimumFractionDigits:1,maximumFractionDigits:1}) + ' Wo.' : '—'}</td>
+      <td style="text-align:right">${p.prodNeed > 0 ? '<strong style="color:var(--danger)">' + fmt(p.prodNeed) + '</strong>' : '—'}</td>
+    </tr>`).join('');
+
+  const fbaRows = (f.fbaAll || []).map(x => `
+    <tr>
+      <td><strong>${x.skuBase}</strong>${x.urgent ? ' <span style="color:var(--danger);font-size:0.7rem;font-weight:700">⚠</span>' : ''}</td>
+      <td style="text-align:right">${fmt(x.fbaStock)}</td>
+      <td style="text-align:right">${x.fbaDaysLeft != null ? x.fbaDaysLeft + ' Tage' : '—'}</td>
+      <td style="text-align:right">${x.sendNow > 0 ? fmt(x.sendNow) : '—'}</td>
+      <td style="text-align:right">${x.newProd > 0 ? fmt(x.newProd) : '—'}</td>
+    </tr>`).join('');
+
+  const massnahmen = [];
+  if (f.einkauf.stillBuySacks > 0) massnahmen.push(`Einkauf: ${fmt(f.einkauf.stillBuySacks)} Säcke / ${fmtKg(f.einkauf.stillToBuyKg)} KG`);
+  if (f.einkauf.demontageSaecke > 0) massnahmen.push(`Demontage: ${fmt(f.einkauf.demontageSaecke)} Säcke ${f.sack9Sku} öffnen`);
+  (f.einkauf.fertigwareDemontage || []).forEach(d => massnahmen.push(`Demontage: ${fmt(d.stk)} Stk. ${d.sku} zu Rohware zurückbauen`));
+  (f.fbmProduction || []).filter(p => p.prodNeed > 0).forEach(p => massnahmen.push(`Produktion: ${fmt(p.prodNeed)} Stk. ${p.sku}`));
+  (f.fbaAll || []).filter(x => x.sendNow > 0 || x.newProd > 0).forEach(x => {
+    const parts = [];
+    if (x.sendNow > 0) parts.push(fmt(x.sendNow) + ' Stk. sofort senden');
+    if (x.newProd > 0) parts.push(fmt(x.newProd) + ' Stk. neu produzieren');
+    massnahmen.push(`FBA ${x.skuBase}: ${parts.join(', ')}`);
+  });
+
+  const demandHtml = lagerFam ? buildExplorerDemandMatrix(lagerFam)
+    : '<div style="color:var(--muted);font-size:0.82rem">Nachfrage-Aufschlüsselung nicht verfügbar.</div>';
+
+  return `
+  <div class="explorer-detail">
+    <div class="explorer-detail-col">
+      <div class="explorer-detail-title">Bestand</div>
+      ${fbmRows ? `<table class="explorer-mini-table"><thead><tr><th>SKU</th><th style="text-align:right">Bestand</th><th style="text-align:right">Ø/Wo</th><th style="text-align:right">Ziel</th><th style="text-align:right">Reichw.</th><th style="text-align:right">Produzieren</th></tr></thead><tbody>${fbmRows}</tbody></table>` : '<div style="color:var(--muted);font-size:0.82rem">Keine Fertigware-Größen mit Verkäufen.</div>'}
+      ${fbaRows ? `<div style="margin-top:10px;font-size:0.72rem;font-weight:700;text-transform:uppercase;color:var(--muted)">Amazon FBA</div><table class="explorer-mini-table"><thead><tr><th>SKU</th><th style="text-align:right">Bestand</th><th style="text-align:right">Reichw.</th><th style="text-align:right">Senden</th><th style="text-align:right">Produzieren</th></tr></thead><tbody>${fbaRows}</tbody></table>` : ''}
+    </div>
+    <div class="explorer-detail-col">
+      <div class="explorer-detail-title">Nachfrage</div>
+      ${demandHtml}
+    </div>
+    <div class="explorer-detail-col">
+      <div class="explorer-detail-title">Empfohlene Maßnahmen</div>
+      ${massnahmen.length ? `<ul class="explorer-massnahmen">${massnahmen.map(m => `<li>${m}</li>`).join('')}</ul>` : '<div style="color:var(--success);font-size:0.82rem">✓ Keine Maßnahme erforderlich.</div>'}
+    </div>
+  </div>`;
+}
+
 // ─── Alle SKUs (SKU-Hauptansicht mit ToDo-Tags) ────────────────────────────────
 // Kein eigener Server-Endpunkt: baut die ToDo-Tags direkt aus denselben Daten,
 // die auch die Wochenplanung-Tabs zeigen (buildSkuTodoMap), damit garantiert
@@ -2893,7 +3119,7 @@ const SKU_TODO_DEFS = {
   'prod-main': { label: 'Produktion Main',  icon: '📦', tabKey: 'prod-main' },
   'prod-fba':  { label: 'Produktion FBA',   icon: '🏭', tabKey: 'versand' },
   versand:     { label: 'Versand',          icon: '✈️', tabKey: 'versand' },
-  buyback:     { label: 'Buyback',          icon: '♻️', tabKey: 'buyback' },
+  buyback:     { label: 'Buyback',          icon: '♻️', tabKey: 'bestand' },
 };
 
 function buildSkuTodoMap(d, buyback) {
