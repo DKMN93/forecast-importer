@@ -2349,6 +2349,118 @@ app.get('/api/mhd-extend', (req, res) => {
   }
 });
 
+// ─── PLC (Produktlebenszyklus) ohne manuelle Launchdatumspflege ──────────────
+// Etappe 2, David-Vorgabe 28.11.2026: MRPeasy pflegt kein Erstellungsdatum je
+// Artikel (geprüft 28.11.2026 — die Spaltenauswahl im Artikel-Modul kennt kein
+// "Erstellt am"). Statt dessen das erste tatsächliche Verkaufsdatum aus den
+// Shopify-Bestelldaten als Launch-Proxy nutzen — inhaltlich sogar treffender
+// als ein MRPeasy-Erstellungsdatum (ein Artikel kann lange vor dem ersten
+// Verkauf angelegt worden sein). 7/30/90-Tage-Trend aus denselben Daten.
+const PLC_HISTORY_DAYS   = 400; // > 1 Jahr, genug um "neu" von "alter Langsamdreher" zu unterscheiden
+const PLC_LAUNCH_MAX_TAGE = 90; // unter diesem Alter: Launch-Phase, noch keine Strategie-Empfehlung
+
+async function buildPlcData() {
+  const cfg = loadConfig();
+  if (!cfg.shopifyDomain || !cfg.shopifyToken) return { error: 'Shopify nicht konfiguriert', items: [] };
+
+  const shopify   = new ShopifyClient(cfg.shopifyDomain, cfg.shopifyToken);
+  const lineItems = await shopify.getLineItems(PLC_HISTORY_DAYS);
+  const now       = new Date();
+
+  const bySku = {};
+  for (const item of lineItems) {
+    const d = new Date(item.date);
+    if (isNaN(d.getTime())) continue;
+    if (!bySku[item.sku]) bySku[item.sku] = { qty7: 0, qty30: 0, qty90: 0, qtyTotal: 0, firstSale: d, lastSale: d };
+    const s = bySku[item.sku];
+    const ageTage = (now - d) / 86400000;
+    s.qtyTotal += item.qty;
+    if (ageTage <= 7)  s.qty7  += item.qty;
+    if (ageTage <= 30) s.qty30 += item.qty;
+    if (ageTage <= 90) s.qty90 += item.qty;
+    if (d < s.firstSale) s.firstSale = d;
+    if (d > s.lastSale)  s.lastSale  = d;
+  }
+
+  const artData  = loadArticles();
+  const artItems = artData.items || {};
+  const minVelocityForStock = cfg.minVelocityForStock || 10;
+  const adHocMaxVelocity    = cfg.adHocMaxVelocity    || 5;
+
+  const items = [];
+  for (const [nr, art] of Object.entries(artItems)) {
+    if ((art.group || '') === 'Rohstoffe') continue;
+    if (/-9(\.\d+)?$/i.test(nr)) continue; // Herstellergebinde, keine Endkunden-Verkaufseinheit
+
+    const s = bySku[nr];
+    if (!s) {
+      items.push({
+        sku: nr, name: art.name,
+        status: 'nicht bewertbar', grund: `Kein Verkauf in den letzten ${PLC_HISTORY_DAYS} Tagen`,
+        tatsaechlicheStrategie: null, empfohleneStrategie: null, abweichung: false,
+      });
+      continue;
+    }
+
+    const tageSeitErstverkauf = Math.round((now - s.firstSale) / 86400000);
+    const istLaunch = tageSeitErstverkauf < PLC_LAUNCH_MAX_TAGE;
+    const vPW7  = +(s.qty7  / 1        ).toFixed(1);
+    const vPW30 = +(s.qty30 / (30 / 7) ).toFixed(1);
+    const vPW90 = +(s.qty90 / (90 / 7) ).toFixed(1);
+
+    const tatsaechlicheStrategie = vPW90 >= minVelocityForStock ? 'lagerartikel'
+      : vPW90 < adHocMaxVelocity ? 'ad-hoc' : 'mitteldreher';
+
+    let empfohleneStrategie, status;
+    if (istLaunch) {
+      status = 'launch';
+      empfohleneStrategie = 'noch beobachten (Launch-Phase, Daten zu jung für eine Empfehlung)';
+    } else {
+      status = 'etabliert';
+      if (vPW30 >= minVelocityForStock && vPW90 >= minVelocityForStock) empfohleneStrategie = 'lagerartikel';
+      else if (vPW30 < adHocMaxVelocity && vPW90 < adHocMaxVelocity) empfohleneStrategie = 'ad-hoc';
+      else empfohleneStrategie = 'unverändert (Grenzbereich)';
+    }
+
+    const abweichung = !istLaunch
+      && empfohleneStrategie !== 'unverändert (Grenzbereich)'
+      && empfohleneStrategie !== tatsaechlicheStrategie;
+
+    items.push({
+      sku: nr, name: art.name,
+      status,
+      tageSeitErstverkauf,
+      vPW7, vPW30, vPW90,
+      tatsaechlicheStrategie,
+      empfohleneStrategie,
+      abweichung,
+    });
+  }
+
+  // Abweichungen zuerst (handlungsrelevant), dann nach Verkaufsgeschwindigkeit.
+  items.sort((a, b) => (b.abweichung - a.abweichung) || ((b.vPW90 || 0) - (a.vPW90 || 0)));
+
+  return {
+    period: { historyDays: PLC_HISTORY_DAYS, launchMaxTage: PLC_LAUNCH_MAX_TAGE, minVelocityForStock, adHocMaxVelocity },
+    items,
+    summary: {
+      total: items.length,
+      launch: items.filter(i => i.status === 'launch').length,
+      nichtBewertbar: items.filter(i => i.status === 'nicht bewertbar').length,
+      abweichungen: items.filter(i => i.abweichung).length,
+    },
+  };
+}
+
+app.get('/api/plc', async (req, res) => {
+  try {
+    res.json(await buildPlcData());
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: e.message });
+  }
+});
+
 // ─── FBA Wochenplanung ────────────────────────────────────────────────────────
 // Lead times: 7 Tage Produktion + 14 Tage Amazon Einlagerung = 21 Tage gesamt
 
