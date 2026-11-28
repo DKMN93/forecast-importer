@@ -2849,37 +2849,45 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
       const kgEquiv   = !isKg && it.weightKg > 0 ? +(it.aufLager * it.weightKg).toFixed(2) : null;
       const gebucht   = it.aufLager - it.verfuegbar;
       const urgColor  = it.tageBisMhd < 30 ? 'color:var(--danger);font-weight:700' : it.tageBisMhd < 90 ? 'color:var(--warn);font-weight:700' : 'color:var(--text)';
+      const risikoCell = it.versandrisiko
+        ? `<span style="color:var(--danger);font-weight:700">⚠ seit ${Math.abs(it.tageBisLetzterVersand)} Tg. überfällig</span>`
+        : `<span style="color:var(--muted)">noch ${it.tageBisLetzterVersand} Tg.</span>`;
       return `<tr>
         <td>${it.lagerort || '—'}</td>
         <td style="font-size:0.82rem">${it.charge}</td>
-        <td><strong>${it.sku}</strong></td>
+        <td><strong>${it.sku}</strong>${it.hatFbaVariante ? ' <span style="font-size:0.68rem;color:var(--muted)">(FBA)</span>' : ''}</td>
         <td style="font-size:0.82rem">${it.name}</td>
         <td style="text-align:right">${fmt(it.aufLager)} ${it.unit || ''}${kgEquiv !== null ? `<div style="font-size:0.7rem;color:var(--muted)">= ${kgEquiv} kg</div>` : ''}${gebucht > 0 ? `<div style="font-size:0.68rem;color:var(--warn)">davon ${fmt(gebucht)} gebucht</div>` : ''}</td>
         <td>${it.verfallsdatum}</td>
         <td style="text-align:right;${urgColor}">${it.tageBisMhd} Tage</td>
+        <td style="text-align:right">${risikoCell}</td>
       </tr>`;
     }).join('');
+
+    const risikoCount = mhdExtend.summary.versandrisiko || 0;
 
     section8 = `
     <div class="wp-section">
       <div class="wp-section-header">
         <span style="font-size:1.1rem">🏷️</span>
         <h3>MHD Extend — Chargen umkleben</h3>
-        ${mhdExtend.items.length > 0
-          ? `<span class="wp-badge" style="background:rgba(200,150,60,0.3)">⚠ ${mhdExtend.summary.total} Chargen · ${mhdExtend.summary.skuCount} SKUs</span>`
-          : `<span class="wp-badge" style="background:rgba(46,125,82,0.3)">✓ Nichts unter ${mhdExtend.period.months} Mo.</span>`}
+        ${risikoCount > 0
+          ? `<span class="wp-badge" style="background:rgba(200,60,60,0.3)">⚠ ${risikoCount} mit Versandrisiko</span>`
+          : `<span class="wp-badge" style="background:rgba(46,125,82,0.3)">✓ Kein akutes Versandrisiko</span>`}
+        <span class="wp-badge" style="background:rgba(200,150,60,0.3)">${mhdExtend.summary.total} Chargen · ${mhdExtend.summary.skuCount} SKUs im Blick</span>
       </div>
       <div style="padding:8px 20px 0;font-size:0.75rem;color:var(--muted)">
-        Chargen mit unter ${mhdExtend.period.months} Monaten Restlaufzeit, die noch nicht abgelaufen sind — Kandidaten zum
-        Umkleben/Neuetikettieren, solange noch Zeit dafür ist. Läuft eine Charge tatsächlich ab, wandert sie stattdessen in "Abschreiben".
+        Kandidaten bis ${mhdExtend.period.zielMonate} Monate Restlaufzeit — Kunden brauchen bei Ankunft mindestens ${mhdExtend.period.minMonate} Monate.
+        "Versandrisiko" berücksichtigt bereits Produktion/Transport (lokal) bzw. Amazon-Einlagerung + Standzeit (FBA): danach reicht die Zeit
+        nicht mehr, um die Mindest-Resthaltbarkeit beim Kunden zu garantieren. Läuft eine Charge tatsächlich ab, wandert sie stattdessen in "Abschreiben".
       </div>
       ${mhdExtend.items.length > 0 ? `<div class="table-wrap"><table>
         <thead><tr>
           <th>Lagerplatz</th><th>Charge</th><th>Artikelnummer</th><th>Artikelname</th>
-          <th style="text-align:right">Menge</th><th>MHD</th><th style="text-align:right">Tage bis MHD</th>
+          <th style="text-align:right">Menge</th><th>MHD</th><th style="text-align:right">Tage bis MHD</th><th style="text-align:right">Letzter Versand</th>
         </tr></thead>
         <tbody>${meRows}</tbody>
-      </table></div>` : '<div class="wp-empty">Keine Chargen unter der Restlaufzeit-Grenze gefunden.</div>'}
+      </table></div>` : '<div class="wp-empty">Keine Chargen im Betrachtungsfenster gefunden.</div>'}
     </div>`;
   } else {
     section8 = `

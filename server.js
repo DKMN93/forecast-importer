@@ -2230,6 +2230,29 @@ app.get('/api/abschreiben', (req, res) => {
 // macht Umkleben keinen Sinn mehr).
 const MHD_EXTEND_MONTHS = 6;
 
+// MHD-Risikoberechnung (Etappe 2, David-Vorgabe 28.11.2026): Kunden brauchen
+// bei Ankunft 6 Monate Rest-MHD (Minimum), Ziel sind 9 Monate. Die reine
+// "Tage bis MHD"-Zahl oben reicht nicht — zwischen "jetzt verschicken" und
+// "beim Kunden ankommen" liegt eine Versandkette, die selbst schon MHD
+// verbraucht (Produktion falls noch nicht fertig, Transport, bei FBA
+// zusätzlich Amazon-Einlagerung UND die Standzeit im Amazon-Lager bis zum
+// Verkauf). Bewusst einfache, konservative Pauschalwerte statt einer neuen
+// Logistik-Simulation — siehe MHD_PUFFER_TAGE_* unten.
+const MHD_KUNDE_MIN_MONATE = 6;
+const MHD_KUNDE_ZIEL_MONATE = 9;
+// Lokal/FBM: fertige Ware, nur noch der eigentliche Versand bis zum Kunden.
+const MHD_PUFFER_TAGE_LOKAL = 5;
+// FBA, noch NICHT bei Amazon (Lot-Standort Main site): Produktion+Amazon-
+// Einlagerung (FBA_LEAD_TOTAL, s.u.) PLUS eine konservativ angenommene
+// Standzeit im Amazon-Lager bis zum Verkauf an den Endkunden (kein Soll-Wert,
+// nur eine pauschale Annahme — bei Bedarf später durch echte FBA-Velocity
+// ersetzbar).
+const MHD_PUFFER_TAGE_FBA_LAGERSTAND = 60;
+// FBA, Lot-Standort bereits "Amazon FBA": Produktion/Einlagerung sind schon
+// gelaufen, nur noch Rest-Standzeit bis zum Verkauf + kurzer Versand an den
+// Endkunden — deutlich kürzerer Puffer als beim noch nicht verschickten Fall.
+const MHD_PUFFER_TAGE_FBA_BEREITS_DORT = 33;
+
 // Fertigwarendemontage (Einkauf-Stufe 3, buildWochenplanungData): ab welcher
 // Überreichweite eine andere Packungsgröße der Familie demontiert werden darf,
 // und wie viel Reichweite danach mindestens stehen bleiben muss. Modul-Ebene,
@@ -2243,18 +2266,45 @@ function buildMhdExtendData() {
   const artItems = artData.items || {};
   const lotsData = loadStockLots();
   const lots     = lotsData.lots || {};
+  const fbaItems = (loadFbaStock().items) || {};
   const today    = new Date(); today.setHours(0, 0, 0, 0);
-  const cutoff   = new Date(today); cutoff.setDate(cutoff.getDate() + MHD_EXTEND_MONTHS * 30.44);
+  // Kandidatenfenster bis zum ZIEL (9 Monate), damit auch Chargen auftauchen,
+  // die das Minimum (6 Monate) noch knapp schaffen, aber vom Ziel schon
+  // abweichen — die eigentliche Dringlichkeit zeigt `versandrisiko` je Lot.
+  const cutoff   = new Date(today); cutoff.setDate(cutoff.getDate() + MHD_KUNDE_ZIEL_MONATE * 30.44);
 
   const items = [];
   for (const [sku, lotArr] of Object.entries(lots)) {
     const art = artItems[sku];
     if (art && WRITEOFF_IGNORED_GROUPS.has(art.group)) continue;
+    // Hat die Familie eine FBA-Variante? Dann konservativ mit dem längeren
+    // FBA-Versandpuffer rechnen, da ein Teil dieser Charge dorthin gehen kann.
+    const hatFbaVariante = !!fbaItems[sku + '-FBA'];
 
     for (const l of lotArr) {
       const exp = parseDeDate(l.verfallsdatum);
       if (!exp || exp < today || exp > cutoff) continue; // noch nicht abgelaufen, aber bald
       const tageBisMhd = Math.round((exp - today) / (1000 * 60 * 60 * 24));
+
+      // Puffer hängt vom TATSÄCHLICHEN Lot-Standort ab, nicht nur davon, ob
+      // die Familie eine FBA-Variante hat: eine Charge, die schon bei Amazon
+      // liegt, hat Produktion/Einlagerung bereits hinter sich — nur die
+      // Restzeit bis zum Verkauf + kurzer Versand an den Kunden zählt noch.
+      const liegtBeiFba = /amazon|fba/i.test(l.standort || '');
+      const versandPufferTage = liegtBeiFba
+        ? MHD_PUFFER_TAGE_FBA_BEREITS_DORT
+        : hatFbaVariante
+          ? FBA_LEAD_TOTAL + MHD_PUFFER_TAGE_FBA_LAGERSTAND
+          : MHD_PUFFER_TAGE_LOKAL;
+
+      // Letztes zulässiges Versanddatum: MHD minus Mindest-Resthaltbarkeit
+      // beim Kunden (6 Monate) minus Versand-/Lagerkette bis dahin. Danach
+      // ist die Charge nicht mehr risikofrei versendbar — FEFO vorausgesetzt
+      // (älteste Charge zuerst, siehe bestehende Skills/Buyback-Logik).
+      const letztesVersanddatum = new Date(exp);
+      letztesVersanddatum.setDate(letztesVersanddatum.getDate() - Math.round(MHD_KUNDE_MIN_MONATE * 30.44) - versandPufferTage);
+      const tageBisLetzterVersand = Math.round((letztesVersanddatum - today) / (1000 * 60 * 60 * 24));
+      const versandrisiko = tageBisLetzterVersand < 0;
 
       items.push({
         sku, name: art ? art.name : '', group: art ? art.group : '',
@@ -2264,22 +2314,28 @@ function buildMhdExtendData() {
         unit: art ? art.unit : '', weightKg: art ? art.weightKg || 0 : 0,
         verfallsdatum: l.verfallsdatum,
         tageBisMhd,
+        hatFbaVariante,
+        liegtBeiFba,
+        letztesVersanddatum: letztesVersanddatum.toISOString().slice(0, 10),
+        tageBisLetzterVersand,
+        versandrisiko,
         lieferant: l.lieferant || '',
         actMatchingId: l.actMatchingId || '',
       });
     }
   }
 
-  // Am knappsten zuerst — dringendster Fall für den Lagergang zuerst.
-  items.sort((a, b) => a.tageBisMhd - b.tageBisMhd);
+  // Größtes Risiko zuerst (negativste tageBisLetzterVersand), dann knappstes MHD.
+  items.sort((a, b) => a.tageBisLetzterVersand - b.tageBisLetzterVersand || a.tageBisMhd - b.tageBisMhd);
 
   return {
     updatedAt: lotsData.updatedAt || null,
-    period: { months: MHD_EXTEND_MONTHS },
+    period: { months: MHD_KUNDE_MIN_MONATE, minMonate: MHD_KUNDE_MIN_MONATE, zielMonate: MHD_KUNDE_ZIEL_MONATE },
     items,
     summary: {
       total:    items.length,
       skuCount: new Set(items.map(i => i.sku)).size,
+      versandrisiko: items.filter(i => i.versandrisiko).length,
     },
   };
 }
