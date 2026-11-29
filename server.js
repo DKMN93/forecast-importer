@@ -168,11 +168,16 @@ app.get('/api/config', (req, res) => {
     targetMonths:      cfg.targetMonths  || cfg.targetWeeks || 2,
     forecastDays:      cfg.forecastDays  || 90,
     lieferzeitWochen:  cfg.lieferzeitWochen || 2,
-    // Lager-Zielreichweiten (Tage)
-    rohwareTargetDays: cfg.rohwareTargetDays || 28,
-    anbruchTargetDays: cfg.anbruchTargetDays || 14,
-    fbmTargetDays:     cfg.fbmTargetDays     || 14,
-    fbaTargetDays:     cfg.fbaTargetDays     || 35,
+    // Lager-Zielreichweiten (Tage) — Standardwerte David-Vorgabe 29.11.2026
+    rohwareTargetDays: cfg.rohwareTargetDays || 42,
+    anbruchTargetDays: cfg.anbruchTargetDays || 21,
+    fbmTargetDays:     cfg.fbmTargetDays     || 21,
+    // Ad-hoc-Fertigware (Tempo-Klasse mitteldreher/langsamdreher, siehe tier):
+    // eigener, bewusst niedrigerer Zielwert als FBM-Lagerartikel (schnelldreher)
+    // — produziert wird hier nur zum konkreten Kundenauftrag, kein Vorrat auf
+    // Zielreichweite. 0 heißt explizit: kein Lagerpuffer vorgesehen.
+    adHocFbmTargetDays: cfg.adHocFbmTargetDays ?? 0,
+    fbaTargetDays:     cfg.fbaTargetDays     || 42,
     minVelocityForStock: cfg.minVelocityForStock || 10,
     adHocMaxVelocity:  cfg.adHocMaxVelocity  || 5,
     configured:        !!(cfg.shopifyDomain && cfg.shopifyToken),
@@ -184,7 +189,7 @@ app.post('/api/config', (req, res) => {
   const cfg = loadConfig();
   const { shopifyDomain, shopifyToken, shopifyClientId, shopifyClientSecret,
           targetMonths, forecastDays, lieferzeitWochen,
-          rohwareTargetDays, anbruchTargetDays, fbmTargetDays, fbaTargetDays, minVelocityForStock, adHocMaxVelocity } = req.body;
+          rohwareTargetDays, anbruchTargetDays, fbmTargetDays, adHocFbmTargetDays, fbaTargetDays, minVelocityForStock, adHocMaxVelocity } = req.body;
 
   if (shopifyDomain)       cfg.shopifyDomain       = shopifyDomain.replace(/^https?:\/\//, '').replace(/\/$/, '');
   if (shopifyClientId)     cfg.shopifyClientId     = shopifyClientId;
@@ -196,6 +201,7 @@ app.post('/api/config', (req, res) => {
   if (rohwareTargetDays)   cfg.rohwareTargetDays   = parseInt(rohwareTargetDays);
   if (anbruchTargetDays)   cfg.anbruchTargetDays   = parseInt(anbruchTargetDays);
   if (fbmTargetDays)       cfg.fbmTargetDays       = parseInt(fbmTargetDays);
+  if (adHocFbmTargetDays !== undefined && adHocFbmTargetDays !== '') cfg.adHocFbmTargetDays = parseInt(adHocFbmTargetDays);
   if (fbaTargetDays)       cfg.fbaTargetDays       = parseInt(fbaTargetDays);
   if (minVelocityForStock !== undefined && minVelocityForStock !== '') cfg.minVelocityForStock = parseFloat(minVelocityForStock);
   if (adHocMaxVelocity !== undefined && adHocMaxVelocity !== '') cfg.adHocMaxVelocity = parseFloat(adHocMaxVelocity);
@@ -1489,9 +1495,9 @@ app.get('/api/artikel', async (req, res) => {
     const months          = days / 30;
     // Dieselben Zielreichweiten (Tage) wie im Wochenplan (Etappe 1/2) — hier
     // nur zur Anzeige/Bearbeitung im Artikel-Explorer, keine eigene Logik.
-    const globalRohwareTargetDays = cfg.rohwareTargetDays || 28;
-    const globalAnbruchTargetDays = cfg.anbruchTargetDays || 14;
-    const globalFbmTargetDays     = cfg.fbmTargetDays     || 14;
+    const globalRohwareTargetDays = cfg.rohwareTargetDays || 42;
+    const globalAnbruchTargetDays = cfg.anbruchTargetDays || 21;
+    const globalFbmTargetDays     = cfg.fbmTargetDays     || 21;
 
     const artData    = loadArticles();
     const artItems   = artData.items || {};
@@ -2504,7 +2510,7 @@ const FBM_MIN_FALLBACK_WEEKS = 2;
 app.get('/api/fba-planung', (req, res) => {
   try {
     const cfg       = loadConfig();
-    const fbaTargetDays = cfg.fbaTargetDays || 35;
+    const fbaTargetDays = cfg.fbaTargetDays || 42;
 
     const fbaData      = loadFbaStock();
     const fbaItems     = fbaData.items || {};
@@ -2661,8 +2667,8 @@ app.get('/api/lagerbestand', async (req, res) => {
     const cfg       = loadConfig();
     const days      = parseInt(req.query.days) || cfg.forecastDays || 90;
     const weeks     = days / 7;
-    const fbmTargetDays    = cfg.fbmTargetDays  || 14;
-    const fbaTargetDays    = cfg.fbaTargetDays  || 35;
+    const fbmTargetDays    = cfg.fbmTargetDays  || 21;
+    const fbaTargetDays    = cfg.fbaTargetDays  || 42;
     const FBM_TARGET_WEEKS = fbmTargetDays / 7;
     const FBA_TARGET_WEEKS = fbaTargetDays / 7;
 
@@ -2844,19 +2850,24 @@ async function buildWochenplanungData(reqDays) {
     const cfg               = loadConfig();
     const days              = reqDays || cfg.forecastDays || 90;
     const weeks             = days / 7;
-    const fbmTargetDays     = cfg.fbmTargetDays     || 14;
-    const rohwareTargetDays = cfg.rohwareTargetDays || 28;
+    const fbmTargetDays     = cfg.fbmTargetDays     || 21;
+    const rohwareTargetDays = cfg.rohwareTargetDays || 42;
     // Anbruch-Zielreichweite (Eimer + zugehöriger offener Nachfüllsack, ein
     // gemeinsamer logischer Bestand — David-Vorgabe 28.11.2026) ist bewusst
     // ein EIGENER Wert, unabhängig von fbmTargetDays (Fertigware-Lagerreich-
-    // weite) — auch wenn beide zufällig denselben Default (14 Tage) haben.
-    // Eine Änderung des einen Werts darf den anderen nie mitziehen.
-    const anbruchTargetDays = cfg.anbruchTargetDays || 14;
-    const fbaTargetDays     = cfg.fbaTargetDays     || 35;
+    // weite). Eine Änderung des einen Werts darf den anderen nie mitziehen.
+    const anbruchTargetDays = cfg.anbruchTargetDays || 21;
+    // Ad-hoc-Fertigware (David-Vorgabe 29.11.2026): eigener, bewusst
+    // niedrigerer Zielwert für Mittel-/Langsamdreher (tier !== schnelldreher)
+    // — dort wird nur zum konkreten Kundenauftrag produziert, kein
+    // Lagerpuffer zur Zielreichweite. Default 0 = kein Puffer.
+    const adHocFbmTargetDays = cfg.adHocFbmTargetDays ?? 0;
+    const fbaTargetDays     = cfg.fbaTargetDays     || 42;
     const minVelocityForStock = cfg.minVelocityForStock || 10;
     const adHocMaxVelocity  = cfg.adHocMaxVelocity  || 5;
     const targetWeeks        = fbmTargetDays / 7;
     const anbruchTargetWeeks = anbruchTargetDays / 7;
+    const adHocFbmTargetWeeks = adHocFbmTargetDays / 7;
 
     const artData      = loadArticles();
     const artItems     = artData.items || {};
@@ -2888,9 +2899,9 @@ async function buildWochenplanungData(reqDays) {
       const overrideDays = anbruchTargetDaysOverrideFor(rohwareNr);
       return overrideDays ? overrideDays / 7 : anbruchTargetWeeks;
     };
-    const targetWeeksFor = sku => {
+    const targetWeeksFor = (sku, fallbackWeeks = targetWeeks) => {
       const overrideDays = targetDaysOverrideFor(sku);
-      return overrideDays ? overrideDays / 7 : targetWeeks;
+      return overrideDays ? overrideDays / 7 : fallbackWeeks;
     };
     const today        = new Date(); today.setHours(0, 0, 0, 0);
     // Offene MOs mit Kundenauftrags-Bezug NICHT zusätzlich von rawNeed abziehen:
@@ -3029,7 +3040,13 @@ async function buildWochenplanungData(reqDays) {
         const bundleUnits = Object.values(sd.bundles).reduce((s, b) => s + b.baseUnits, 0);
         const totalUnits  = sd.direct + bundleUnits;
         const velocityPW  = weeks > 0 ? totalUnits / weeks : 0;
-        const targetStk   = Math.ceil(velocityPW * targetWeeksFor(sku));
+        // Tempo-Klasse vor der Zielmenge berechnet (David-Vorgabe 29.11.2026):
+        // Schnelldreher bekommen die FBM-Lagerartikel-Zielreichweite, Mittel-/
+        // Langsamdreher die eigene, bewusst niedrigere Ad-hoc-Zielreichweite
+        // (Default 0 — kein Vorrat, nur zum konkreten Kundenauftrag). Eine
+        // individuelle SKU-Ausnahme (sku-targets.json) geht in jedem Fall vor.
+        const tierFallbackWeeks = velocityPW >= minVelocityForStock ? targetWeeks : adHocFbmTargetWeeks;
+        const targetStk   = Math.ceil(velocityPW * targetWeeksFor(sku, tierFallbackWeeks));
         const current     = mainAvailOf(sku);
         // Bereits offene, noch nicht fertige MOs ohne Kundenauftrags-Bezug
         // (reine Lagerauffüllung aus einem früheren Wochenlauf) decken einen
@@ -3118,9 +3135,13 @@ async function buildWochenplanungData(reqDays) {
         // versandfertig — das FNSKU-Label sitzt schon seit der Produktion drauf,
         // es gibt kein separates Transit-/Umlagerungs-Zwischenlager mehr.
         const sendableNow = Math.max(0, mainAvail - fbmMinQty);
-        // Höherer Wert aus Sellerboards eigener Empfehlung und Amazons
-        // offiziellem Ship-In-Vorschlag — beide sind gültige Signale.
-        const recommendation = Math.max(fbaItem.recommendedReorder || 0, fbaItem.recommendedShipIn || 0);
+        // Höherer Wert aus Sellerboards eigener Empfehlung, Amazons offiziellem
+        // Ship-In-Vorschlag UND der eigenen konfigurierten Ziel-Reichweite
+        // (fbaTargetDays, David-Vorgabe 29.11.2026) als Sicherheits-Untergrenze
+        // — greift nur, wenn Sellerboard/Amazon niedriger liegen als unser
+        // eigener Zielwert, ersetzt deren Empfehlung aber nie nach unten hin.
+        const fbaTargetFloor = (fbaItem.velocity || 0) * fbaTargetDays;
+        const recommendation = Math.max(fbaItem.recommendedReorder || 0, fbaItem.recommendedShipIn || 0, fbaTargetFloor);
         const trData       = inTransit[fbaSku] || { shipped: 0, received: 0 };
         const enRoute      = Math.max(0, (trData.shipped || 0) - (trData.received || 0));
         const atFba        = (fbaItem.fbaStock || 0) + (fbaItem.fbaReserved || 0);
@@ -3161,6 +3182,7 @@ async function buildWochenplanungData(reqDays) {
           sendableNow,
           recommendedReorder: fbaItem.recommendedReorder || 0,
           recommendedShipIn:  fbaItem.recommendedShipIn || 0,
+          fbaTargetFloor: +fbaTargetFloor.toFixed(1),
           recommendation,
           effRec,
           sendNow,

@@ -591,9 +591,9 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
               <p class="form-hint">Standard-Basis für Verkaufsdaten (im Topbar wählbar)</p>
             </div>
             <div class="form-group">
-              <label class="form-label">Ziel-Reichweite (Monate) <span style="color:var(--muted);font-weight:400">— veraltet</span></label>
+              <label class="form-label">Ziel-Reichweite (Monate) <span style="color:var(--muted);font-weight:400">— nur MRPeasy-Import-CSV</span></label>
               <input type="number" id="cfg_months" value="2" min="0.5" max="12" step="0.5" />
-              <p class="form-hint">Alte Mindestbestandsformel, wird nirgends mehr in der Oberfläche angezeigt — verbindlich sind die Ziel-Reichweiten in Tagen unten.</p>
+              <p class="form-hint">Nicht mehr die Planungsgrundlage (das sind die Ziel-Reichweiten in Tagen unten) — wird ausschließlich noch von der einfachen "MRPeasy Import CSV" (Mindestbestand-Download) genutzt.</p>
             </div>
             <div class="form-group">
               <label class="form-label">Standard-Lieferzeit (Wochen)</label>
@@ -603,21 +603,32 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
           </div>
 
           <div style="margin:20px 0 12px;font-size:0.78rem;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--muted)">Lager-Zielreichweiten</div>
+          <p class="form-hint" style="margin:-8px 0 12px">Gelten als globaler Standard. Eine individuelle Zielreichweite je Artikel (Rohstofffamilien-Explorer, Doppelklick = Reset auf Global) hat immer Vorrang vor diesen Werten.</p>
           <div class="form-grid">
             <div class="form-group">
-              <label class="form-label">Rohware (Tage)</label>
-              <input type="number" id="cfg_rohware_days" value="28" min="7" max="180" step="1" />
-              <p class="form-hint">Standard: 28 Tage (LT 3–5d + Slotting 7d + Prod 5d + Puffer)</p>
+              <label class="form-label">Rohware gesamt (Tage)</label>
+              <input type="number" id="cfg_rohware_days" value="42" min="7" max="180" step="1" />
+              <p class="form-hint">Standard: 42 Tage. Gilt als Untergrenze — eine gepflegte, längere Lieferzeit je Rohware-Artikel verlängert automatisch weiter.</p>
             </div>
             <div class="form-group">
-              <label class="form-label">FBM Lager (Tage)</label>
-              <input type="number" id="cfg_fbm_days" value="30" min="14" max="180" step="1" />
-              <p class="form-hint">Standard: 50 Tage (Recovery-Stack + Sicherheit)</p>
+              <label class="form-label">Rohstoffeimer / Anbruch (Tage)</label>
+              <input type="number" id="cfg_anbruch_days" value="21" min="0" max="90" step="1" />
+              <p class="form-hint">Standard: 21 Tage. Eimer + geöffneter Nachfüllsack gelten als ein gemeinsamer Bestand (Eimer-Nachfüllliste).</p>
+            </div>
+            <div class="form-group">
+              <label class="form-label">FBM-Lagerartikel (Tage)</label>
+              <input type="number" id="cfg_fbm_days" value="21" min="0" max="180" step="1" />
+              <p class="form-hint">Standard: 21 Tage. Gilt nur für Schnelldreher (siehe Schnelldreher-Schwelle unten).</p>
+            </div>
+            <div class="form-group">
+              <label class="form-label">Ad-hoc-Fertigware (Tage)</label>
+              <input type="number" id="cfg_adhoc_fbm_days" value="0" min="0" max="90" step="1" />
+              <p class="form-hint">Standard: 0 Tage. Gilt für Mittel-/Langsamdreher ohne Kundenauftrag — kein Lagerpuffer, Produktion nur zum konkreten Auftrag.</p>
             </div>
             <div class="form-group">
               <label class="form-label">Amazon FBA (Tage)</label>
-              <input type="number" id="cfg_fba_days" value="35" min="14" max="90" step="1" />
-              <p class="form-hint">Standard: 35 Tage (Ranking-Schutz + Receiving-Puffer)</p>
+              <input type="number" id="cfg_fba_days" value="42" min="14" max="90" step="1" />
+              <p class="form-hint">Standard: 42 Tage. Wirkt als Sicherheits-Untergrenze unter Sellerboards eigener Empfehlung/Amazons Ship-In-Vorschlag — ersetzt diese nie nach unten, nur nach oben, falls beide niedriger liegen.</p>
             </div>
           </div>
 
@@ -626,12 +637,12 @@ input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); c
             <div class="form-group">
               <label class="form-label">Schnelldreher-Schwelle (Stk./Woche)</label>
               <input type="number" id="cfg_min_velocity" value="10" min="0" max="1000" step="1" />
-              <p class="form-hint">Ab diesem Verkauf/Woche kommt eine Packungsgröße in den wöchentlichen Produktionsbacklog (Vorproduktion zur Zielreichweite). Darunter rein Ad-hoc über das Tagesgeschäft.</p>
+              <p class="form-hint">Ab diesem Verkauf/Woche kommt eine Packungsgröße in den wöchentlichen Produktionsbacklog, mit der FBM-Lagerartikel-Zielreichweite oben als Vorproduktionsziel. Darunter gilt die niedrigere Ad-hoc-Fertigware-Zielreichweite, Produktion nur zum konkreten Kundenauftrag.</p>
             </div>
             <div class="form-group">
               <label class="form-label">Langsamdreher-Grenze (Stk./Woche)</label>
               <input type="number" id="cfg_adhoc_max_velocity" value="5" min="0" max="1000" step="1" />
-              <p class="form-hint">Unter diesem Wert gilt eine Größe als Langsamdreher (nur zur Einordnung/Anzeige, noch ohne eigene Planungslogik). Dazwischen = Mitteldreher, zunächst ebenfalls Ad-hoc.</p>
+              <p class="form-hint">Unter diesem Wert gilt eine Größe als Langsamdreher. Dazwischen = Mitteldreher. Beide Schwellen steuern zusätzlich die PLC-Strategieempfehlung (Wechsel Ad-hoc/Lagerartikel).</p>
             </div>
           </div>
 
@@ -2040,9 +2051,11 @@ async function loadSettings() {
     document.getElementById('cfg_days').value          = cfg.forecastDays     || 90;
     document.getElementById('cfg_months').value        = cfg.targetMonths     || 2;
     document.getElementById('cfg_lieferzeit').value    = cfg.lieferzeitWochen || 2;
-    document.getElementById('cfg_rohware_days').value  = cfg.rohwareTargetDays || 28;
-    document.getElementById('cfg_fbm_days').value      = cfg.fbmTargetDays    || 50;
-    document.getElementById('cfg_fba_days').value      = cfg.fbaTargetDays    || 35;
+    document.getElementById('cfg_rohware_days').value  = cfg.rohwareTargetDays || 42;
+    document.getElementById('cfg_anbruch_days').value  = cfg.anbruchTargetDays || 21;
+    document.getElementById('cfg_fbm_days').value      = cfg.fbmTargetDays    || 21;
+    document.getElementById('cfg_adhoc_fbm_days').value = cfg.adHocFbmTargetDays ?? 0;
+    document.getElementById('cfg_fba_days').value      = cfg.fbaTargetDays    || 42;
     document.getElementById('cfg_min_velocity').value  = cfg.minVelocityForStock ?? 10;
     document.getElementById('cfg_adhoc_max_velocity').value = cfg.adHocMaxVelocity ?? 5;
   } catch (e) {}
@@ -2158,7 +2171,9 @@ async function saveSettings() {
     targetMonths:      document.getElementById('cfg_months').value,
     lieferzeitWochen:  document.getElementById('cfg_lieferzeit').value,
     rohwareTargetDays: document.getElementById('cfg_rohware_days').value,
+    anbruchTargetDays: document.getElementById('cfg_anbruch_days').value,
     fbmTargetDays:     document.getElementById('cfg_fbm_days').value,
+    adHocFbmTargetDays: document.getElementById('cfg_adhoc_fbm_days').value,
     fbaTargetDays:     document.getElementById('cfg_fba_days').value,
     minVelocityForStock: document.getElementById('cfg_min_velocity').value,
     adHocMaxVelocity:  document.getElementById('cfg_adhoc_max_velocity').value,
