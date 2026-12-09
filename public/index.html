@@ -1119,6 +1119,42 @@ async function downloadReorderCsv() {
   }
 }
 
+// ─── MRPeasy-Versand-CSV (Amazon FBA, David-Vorgabe 09.12.2026) ──────────────
+// Exportiert ausschließlich die gerade im Tab "Amazon FBA" angezeigten
+// "Jetzt senden"-Positionen (sendNow) — kein Produktions-/Erwartungs-Anteil,
+// keine Nullmengen, identische SKUs zusammengefasst. Reine Mengen-CSV, keine
+// Buchung/Rechnung — der Kunde "Amazon FBA" wird danach manuell in MRPeasy
+// im Kundenauftrag ausgewählt. Format (Part No.;Quantity[;Delivery date])
+// bewusst minimal, vor dem ersten echten Einsatz von David gegen einen
+// Testimport in MRPeasy zu verifizieren.
+function downloadFbaVersandCsv() {
+  if (!wpFbaVersandForExport.length) { toast('Keine Versandpositionen vorhanden', 'err'); return; }
+  const merged = new Map(); // SKU → Menge
+  for (const e of wpFbaVersandForExport) {
+    if (!e.qty || e.qty <= 0) continue;
+    merged.set(e.sku, (merged.get(e.sku) || 0) + e.qty);
+  }
+  if (!merged.size) { toast('Keine Versandpositionen vorhanden', 'err'); return; }
+  // Delivery date bewusst weggelassen: es gibt aktuell keine Datenquelle für
+  // ein tatsächlich geplantes FBA-Lieferdatum (nur optional vorgesehen,
+  // "sofern bekannt") — eine immer leere Spalte würde den MRPeasy-Import nur
+  // unnötig verkomplizieren. Bei Bedarf später ergänzbar.
+  const safe = v => { const s = String(v); return /^[=+\-@\t\r]/.test(s) ? "'" + s : s; };
+  const rows = ['"Part No.";"Quantity"'];
+  for (const [sku, qty] of merged) {
+    rows.push(`"${safe(sku)}";${Math.round(qty)}`);
+  }
+  const csv = '﻿' + rows.join('\r\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'mrpeasy_versand_fba_' + new Date().toISOString().slice(0,10) + '.csv';
+  a.click();
+  URL.revokeObjectURL(url);
+  toast(merged.size + ' Position' + (merged.size !== 1 ? 'en' : '') + ' exportiert ✓');
+}
+
 // ─── Wochenplanung Export (Departments) ───────────────────────────────────────
 async function downloadWochenplanung() {
   toast('Wochenplanung-Export wird erstellt… bitte warten');
@@ -2367,6 +2403,7 @@ function setLagerSearch(q, ev) { _lagerSearch = q; if (ev?.target) { /* debounce
 // Zuletzt geladene Wochenplanung-Daten — für den Packungsgrößen-Filter, der
 // nur neu rendert (kein Re-Fetch nötig, Filter ändert keine Server-Zahlen).
 let wpLastData = null, wpLastBuyback = null, wpLastAbschreiben = null, wpLastMhdExtend = null;
+let wpFbaVersandForExport = [];
 
 // Packungsgrößen-Filter: welche -1..-5-Größen fließen in Produktion Main und
 // Versand & Produktion FBA ein. Default ohne 100g (-1), siehe Feedback: die
@@ -2470,6 +2507,10 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
   const fbaVersand = fbaEntries
     .filter(e => e.fba.sendNow > 0 || e.fba.newProd > 0)
     .sort((a, b) => (a.fba.newProd > 0 ? a.fba.fbaDaysLeft : Infinity) - (b.fba.newProd > 0 ? b.fba.fbaDaysLeft : Infinity));
+  // Für den MRPeasy-Versand-CSV-Export (David-Vorgabe 09.12.2026): exakt die
+  // gerade angezeigten, final vorgesehenen "Jetzt senden"-Mengen — respektiert
+  // denselben Packungsgrößen-Filter wie die Tabelle selbst (WYSIWYG).
+  wpFbaVersandForExport = fbaVersand.filter(e => e.fba.sendNow > 0).map(e => ({ sku: e.fba.skuBase, qty: e.fba.sendNow }));
   let section1 = '';
   if (fbaVersand.length) {
     const rows = fbaVersand.map(({ f, fba }) => {
@@ -2499,6 +2540,7 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
         <h3>Versand & Produktion FBA</h3>
         <span class="wp-badge">${fbaVersand.length} Produkt${fbaVersand.length !== 1 ? 'e' : ''}</span>
         ${d.summary.fbaDringend > 0 ? `<span class="wp-badge" style="background:rgba(200,60,60,0.3)">⚠ ${d.summary.fbaDringend} dringend</span>` : ''}
+        <button class="btn-ghost btn-sm" style="margin-left:auto" onclick="downloadFbaVersandCsv()" title="Part No.;Quantity je 'Jetzt senden'-Position — Kunde Amazon FBA danach manuell in MRPeasy wählen">MRPeasy-Versand-CSV</button>
       </div>
       <div class="table-wrap"><table>
         <thead><tr>
@@ -2677,9 +2719,13 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
         lastPrio = b.prioritaet;
         const m = prioMeta[b.prioritaet] || { label: String(b.prioritaet), color: 'var(--muted)' };
         backlogRows += `<tr style="background:var(--surface2)">
-          <td colspan="7" style="font-size:0.72rem;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:${m.color};padding:8px 16px">Priorität ${b.prioritaet} — ${m.label}</td>
+          <td colspan="8" style="font-size:0.72rem;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:${m.color};padding:8px 16px">Priorität ${b.prioritaet} — ${m.label}</td>
         </tr>`;
       }
+      const materialCell = b.neuAnzulegenStk <= 0 ? '<span style="color:var(--muted)">—</span>'
+        : b.wartend
+          ? `<span style="color:var(--danger);font-weight:700">⏳ wartend</span><div style="font-size:0.68rem;color:var(--muted)">${fmt(b.produzierbareStk)} von ${fmt(b.geplanterBedarfStk)} jetzt · fehlt ${b.fehlendeRohwareKg} kg${b.erwarteterZulaufKg > 0 ? ' · Zulauf ' + b.erwarteterZulaufKg + ' kg erwartet' : ''}</div>`
+          : `<span style="color:var(--success)">✓ produzierbar</span>`;
       backlogRows += `<tr>
         <td>${b.familyKey}</td>
         <td style="font-size:0.78rem;color:var(--muted)">${b.rohwareName}</td>
@@ -2687,18 +2733,22 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
         <td style="text-align:right;${b.neuAnzulegenStk > 0 ? 'color:var(--danger);font-weight:700' : ''}">${b.neuAnzulegenStk > 0 ? fmt(b.neuAnzulegenStk) : '—'}</td>
         <td style="text-align:right;color:var(--muted)">${b.bereitsOffenStk > 0 ? fmt(b.bereitsOffenStk) + '<div style="font-size:0.68rem">' + b.offeneMoNummern.join(', ') + '</div>' : '—'}</td>
         <td style="text-align:right">${b.fuellstunden != null ? b.fuellstunden.toLocaleString('de', {minimumFractionDigits:1, maximumFractionDigits:1}) + ' Std.' : '—'}</td>
+        <td>${materialCell}</td>
         <td>${b.zweck}</td>
       </tr>`;
     });
+    const wartendCount = backlog.filter(b => b.wartend).length;
     sectionBacklog = `
     <div class="wp-section">
       <div class="wp-section-header">
         <span style="font-size:1.1rem">🗂️</span>
         <h3>Produktionsbacklog</h3>
         <span class="wp-badge">${backlog.length} Position${backlog.length !== 1 ? 'en' : ''}</span>
+        ${wartendCount > 0 ? `<span class="wp-badge" style="background:rgba(200,60,60,0.3)">${wartendCount} wartend (Rohware fehlt)</span>` : ''}
       </div>
       <div style="padding:10px 20px;font-size:0.78rem;color:var(--muted);border-bottom:1px solid var(--border)">
         Keine Dienstag/Donnerstag-Zuordnung und keine Kapazitätsgrenze — eine priorisierte Liste, die über beide Produktionstage abgearbeitet wird, so viel wie geschafft wird. Füllstunden sind reine Orientierung.
+        Materialverfügbarkeit berücksichtigt nur tatsächlich vorhandene Rohware (lose + freie -9-Gebinde), erwarteter Wareneingang zählt nicht als verfügbar und wird nur informativ gezeigt. Mehrere Positionen derselben Rohware teilen sich den Bestand nach Priorität, keine Doppelverplanung.
       </div>
       <div class="table-wrap"><table>
         <thead><tr>
@@ -2706,6 +2756,7 @@ function renderWochenplanung(d, buyback, abschreiben, mhdExtend) {
           <th style="text-align:right">Neu anzulegen (Stk.)</th>
           <th style="text-align:right">Bereits offen (nicht neu anlegen!)</th>
           <th style="text-align:right">Füllstunden</th>
+          <th>Material</th>
           <th>Zweck</th>
         </tr></thead>
         <tbody>${backlogRows}</tbody>

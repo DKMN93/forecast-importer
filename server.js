@@ -3505,6 +3505,7 @@ async function buildWochenplanungData(reqDays) {
           bereitsOffenStk,
           offeneMoNummern,
           neuAnzulegenStk,
+          weightKg:     p.weightKg || 0,
           fuellrateProStunde: p.fuellrateProStunde || 0,
           zweck:        p.hatKundenauftrag ? 'Kundenauftrag' : 'Zielreichweite',
         });
@@ -3517,6 +3518,7 @@ async function buildWochenplanungData(reqDays) {
       for (const x of f.fbaAll) {
         if (x.newProd > 0) {
           const fbmMatch = f.fbmProduction.find(p => p.sku === x.skuBase);
+          const fbaArt   = artItems[x.skuBase];
           produktionsbacklog.push({
             prioritaet:   x.urgent ? 3 : 4,
             familyKey:    f.familyKey,
@@ -3525,6 +3527,7 @@ async function buildWochenplanungData(reqDays) {
             bereitsOffenStk: 0,
             offeneMoNummern: [],
             neuAnzulegenStk: x.newProd,
+            weightKg:     fbmMatch ? (fbmMatch.weightKg || 0) : (fbaArt ? (fbaArt.weightKg || 0) : 0),
             fuellrateProStunde: fbmMatch ? (fbmMatch.fuellrateProStunde || 0) : 0,
             zweck:        x.urgent ? 'FBA-Nachschub dringend' : 'FBA-Nachschub',
           });
@@ -3552,6 +3555,7 @@ async function buildWochenplanungData(reqDays) {
         m.zweckSet.add(b.zweck);
         b.offeneMoNummern.forEach(nr => m.moNrSet.add(nr));
         if (!m.fuellrateProStunde && b.fuellrateProStunde) m.fuellrateProStunde = b.fuellrateProStunde;
+        if (!m.weightKg && b.weightKg) m.weightKg = b.weightKg;
       }
     }
     const produktionsbacklogMerged = [...mergedBySku.values()].map(m => ({
@@ -3562,11 +3566,47 @@ async function buildWochenplanungData(reqDays) {
       bereitsOffenStk: m.bereitsOffenStk,
       offeneMoNummern: [...m.moNrSet],
       neuAnzulegenStk: m.neuAnzulegenStk,
+      weightKg:     m.weightKg || 0,
       menge:        m.bereitsOffenStk + m.neuAnzulegenStk,
       fuellstunden: m.fuellrateProStunde > 0 ? +(m.neuAnzulegenStk / m.fuellrateProStunde).toFixed(2) : null,
       zweck:        [...m.zweckSet].join(' + '),
     }));
     produktionsbacklogMerged.sort((a, b) => (a.prioritaet - b.prioritaet) || a.familyKey.localeCompare(b.familyKey));
+
+    // ─── Materialverfügbarkeit im Produktionsbacklog (David-Vorgabe 09.12.2026) ──
+    // Reicht die TATSÄCHLICH vorhandene Rohware (f.poolKg — lose A-Rohware +
+    // freie, demontierbare -9-Originalgebinde, OHNE erwarteten Wareneingang,
+    // siehe dortige Berechnung) für die neu anzulegenden Mengen? Allokation in
+    // der bereits bestehenden Prioritätsreihenfolge (Kundenauftrag zuerst),
+    // ein gemeinsamer, pro Familie fortlaufend abnehmender Pool-Zähler
+    // verhindert, dass mehrere Vorschläge dieselbe Rohware doppelt verplanen.
+    // Bereits als MO angelegte Mengen (bereitsOffenStk) sind davon unberührt
+    // — deren Material ist in MRPeasy schon gegen die jeweilige MO gebucht/
+    // reserviert und daher bereits NICHT mehr Teil von "Verfügbar"/poolKg.
+    // Rohkilo je Stück = Nettofüllgewicht (weightKg), dieselbe Näherung wie
+    // überall sonst in der Einkaufs-/Bedarfsrechnung (keine echte Stückliste
+    // im Datenmodell vorhanden) — bewusst keine neue, zweite Umrechnung.
+    const familyPoolByKey = new Map(families.map(f => [f.familyKey, f.poolKg]));
+    const familyIncomingByKey = new Map(families.map(f => [f.familyKey, f.einkauf.incomingKg]));
+    const familyPoolRemaining = new Map();
+    for (const m of produktionsbacklogMerged) {
+      if (!familyPoolRemaining.has(m.familyKey)) {
+        familyPoolRemaining.set(m.familyKey, familyPoolByKey.get(m.familyKey) || 0);
+      }
+      const remainingBefore = familyPoolRemaining.get(m.familyKey);
+      const benoetigteRohwareKg = +(m.neuAnzulegenStk * m.weightKg).toFixed(2);
+      const produzierbareKg = Math.max(0, Math.min(benoetigteRohwareKg, remainingBefore));
+      const produzierbareStk = m.weightKg > 0 ? Math.min(m.neuAnzulegenStk, Math.floor(produzierbareKg / m.weightKg + 1e-9)) : m.neuAnzulegenStk;
+      const nichtProduzierbareStk = Math.max(0, m.neuAnzulegenStk - produzierbareStk);
+      familyPoolRemaining.set(m.familyKey, Math.max(0, remainingBefore - produzierbareKg));
+
+      m.geplanterBedarfStk = m.neuAnzulegenStk;
+      m.produzierbareStk = produzierbareStk;
+      m.nichtProduzierbareStk = nichtProduzierbareStk;
+      m.fehlendeRohwareKg = +(nichtProduzierbareStk * m.weightKg).toFixed(2);
+      m.erwarteterZulaufKg = +(familyIncomingByKey.get(m.familyKey) || 0).toFixed(1);
+      m.wartend = nichtProduzierbareStk > 0;
+    }
 
     // ─── Lieferfähigkeit Sortiment (Abschnitt 4B, David-Vorgabe 28.11.2026) ──
     // Allgemeine Sortiments-Ausnahmeliste, nicht pro Kundenauftrag: eine
@@ -3769,12 +3809,16 @@ app.get('/api/export/wochenplanung', async (req, res) => {
       prioLabel(b.prioritaet), b.familyKey, b.rohwareName, b.sku,
       b.neuAnzulegenStk, b.bereitsOffenStk, b.offeneMoNummern.join(', '),
       b.fuellstunden ?? '', b.zweck,
+      b.geplanterBedarfStk ?? '', b.produzierbareStk ?? '', b.nichtProduzierbareStk ?? '',
+      b.fehlendeRohwareKg ?? '', b.erwarteterZulaufKg ?? '', b.wartend ? 'Ja' : 'Nein',
     ]);
     addSheet('Produktionsbacklog', [
       'Priorität', 'Familie', 'Rohware', 'SKU',
       'Neu anzulegen (Stk.)', 'Bereits offen (Stk., NICHT neu anlegen)', 'Offene MO-Nummern',
       'Füllstunden (Orientierung)', 'Zweck',
-    ], backlogRows, [24, 16, 30, 16, 18, 28, 24, 24, 20]);
+      'Geplanter Produktionsbedarf (Stk.)', 'Aktuell produzierbare Menge (Stk.)', 'Noch nicht produzierbare Menge (Stk.)',
+      'Fehlende Rohwarenmenge (kg)', 'Erwarteter Wareneingang (kg)', 'Wartend',
+    ], backlogRows, [24, 16, 30, 16, 18, 28, 24, 24, 20, 22, 22, 24, 20, 22, 10]);
 
     // ── Info-Tab ──
     addSheet('Info', ['Wochenplanung-Export', `Stand: ${dateStr}`], [
