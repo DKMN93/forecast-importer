@@ -3499,8 +3499,19 @@ async function buildWochenplanungData(reqDays) {
         if (!istSchnelldreher && !p.hatKundenauftrag) continue;
         if (!hatNeuenBedarf && !p.hatKundenauftrag) continue;
 
+        // Ein bestehender kundengebundener MO (von Knopf ① angelegt) darf
+        // keine zusätzliche Lagerproduktion/Priorität auslösen (David-Vorgabe
+        // 16.12.2026): Schnelldreher laufen immer über die normale
+        // Zielreichweiten-Regel — deren Menge hängt ohnehin nicht von
+        // hatKundenauftrag ab (s. rawNeed oben), nur Prioritaet/Label dürfen
+        // nicht fälschlich auf "Kundenauftrag" springen. Nur echte Ad-hoc-
+        // Artikel (kein Lagerpuffer, adHocFbmTargetWeeks=0 => neuAnzulegenStk
+        // bleibt 0) zeigen bei offenem Kundenauftrag weiterhin Prioritaet 1 —
+        // reine Sichtbarkeit/Anrechnung des bestehenden MOs, kein Mengen-Effekt.
         const kritischeReichweite = p.reichweiteWochen !== null && p.reichweiteWochen < targetWeeksFor(p.sku);
-        const prioritaet = p.hatKundenauftrag ? 1 : (istSchnelldreher && kritischeReichweite) ? 2 : 4;
+        const prioritaet = istSchnelldreher
+          ? (kritischeReichweite ? 2 : 4)
+          : (p.hatKundenauftrag ? 1 : 4);
 
         // bereitsOffenStk/offeneMoNummern = kundengebundene Menge in schon
         // angelegten MOs — NICHT erneut anlegen (siehe Rückmeldung); deren
@@ -3525,7 +3536,7 @@ async function buildWochenplanungData(reqDays) {
           neuAnzulegenStk,
           weightKg:     p.weightKg || 0,
           fuellrateProStunde: p.fuellrateProStunde || 0,
-          zweck:        p.hatKundenauftrag ? 'Kundenauftrag' : 'Zielreichweite',
+          zweck:        istSchnelldreher ? 'Zielreichweite' : (p.hatKundenauftrag ? 'Kundenauftrag' : 'Zielreichweite'),
         });
       }
       // FBA-Neuproduktion gehört komplett in den Backlog, nicht nur die
