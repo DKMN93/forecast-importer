@@ -240,9 +240,10 @@ app.get('/api/dashboard', async (req, res) => {
 
     const artData  = loadArticles();
     const artItems = artData.items || {};
-    // Geplante (noch nicht physisch vorhandene), abgelaufene und gesperrte
-    // Chargen gehören nicht zum verfügbaren Bestand — dieselbe zentrale
-    // Bereinigung wie in /api/wochenplanung (David-Vorgabe 16.12.2026).
+    // Nicht bestätigte (Geplant/Angefordert/Abgebrochen/RMA), abgelaufene
+    // und gesperrte Chargen gehören nicht zum verfügbaren Bestand —
+    // dieselbe zentrale Bereinigung wie in /api/wochenplanung
+    // (David-Vorgabe 16.12.2026).
     const expiredStock = computeExpiredStockMaps();
     const availOf = nr => ((artItems[nr] || {}).available || 0) - excludedStockOf(expiredStock, nr);
 
@@ -762,9 +763,9 @@ app.post('/api/upload-stock-lots', upload.single('file'), (req, res) => {
         lagerort:          iLagerort >= 0 ? (cols[iLagerort] || '') : '',
         aufLager,
         verfuegbar:        iAvail  >= 0 ? pf(cols[iAvail]) : aufLager,
-        // Chargenstatus (z.B. "Empfangen", "Geplant", "RMA zurückgegeben") —
-        // "Geplant" = erwarteter Output eines noch offenen Fertigungsauftrags,
-        // physisch noch nicht da, siehe isLotPlanned/computeExpiredStockMaps.
+        // Chargenstatus (z.B. "Empfangen", "Geplant", "Angefordert", RMA-
+        // Stufen) — nur "Empfangen" zählt als physisch da und verwendbar,
+        // siehe isLotPlanned/computeExpiredStockMaps.
         status:            iStatus >= 0 ? (cols[iStatus] || '') : '',
         verfallsdatum:     iExpiry >= 0 ? (cols[iExpiry] || '') : '',
         mhd:               iMhd    >= 0 ? (cols[iMhd] || '')    : '',
@@ -1815,31 +1816,52 @@ function isLotBlocked(l) {
   return where.includes('sperr') || where.includes('quarantän');
 }
 
-// Chargenstatus "Geplant" (MRPeasy-Chargenexport, Spalte "Status"): der
-// erwartete Output eines noch offenen Fertigungsauftrags ("Quelle" zeigt die
-// MO-Nummer) — MRPeasy weist dessen Menge schon in "Auf Lager"/"Verfügbar"
-// aus, obwohl physisch noch nichts eingegangen/produziert wurde (David-
-// Vorgabe 16.12.2026, Fund beim ersten produktiven Wochenlauf: Vitamin C,
-// Fruktose, Glycin u.a. dadurch fälschlich als sofort produzierbar gezeigt).
-// Diese Menge wird bereits korrekt und separat als erwartete Produktions-
-// menge über den Fertigungsauftrags-Import geführt (moOpenQtyGeneralOf/
-// moOpenQtyCoOf) — ohne Ausschluss hier zählte sie zusätzlich als
-// physischer Bestand, also doppelt.
+// Chargenstatus (MRPeasy-Chargenexport, Spalte "Status", vollständige
+// Werteliste aus dem Status-Dropdown des Chargenformulars, Stand
+// 16.12.2026): "Empfangen" ist der einzige Status, der sicher bestätigten,
+// physisch vorhandenen und verwendbaren Bestand bedeutet. Alle anderen
+// bekannten Werte sind NICHT verwendbar und werden ausgeschlossen:
+// "Geplant" (erwarteter Output einer offenen Bestellung ODER eines offenen
+// Fertigungsauftrags — "Quelle" zeigt PO- oder MO-Nummer — physisch noch
+// nichts eingegangen/produziert; Fund beim ersten produktiven Wochenlauf,
+// David-Vorgabe 16.12.2026: Vitamin C, Fruktose, Glycin u.a. dadurch
+// fälschlich als sofort produzierbar gezeigt), "Angefordert" (noch früherer
+// Stand als "Geplant", erst recht nicht physisch da), "Abgebrochen"
+// (stornierte Charge) sowie die RMA-Zwischenstufen "RMA wartet auf die
+// Qualitätsprüfung"/"RMA wartet auf Reparatur"/"RMA versandfertig" (Ware ist
+// im Retouren-Prozess, nicht frei verwendbar) und — bewusste, vorsichtige
+// Einstufung, siehe Rückmeldung an David — auch "RMA zurückgegeben" (ob
+// physisch zurück ≠ automatisch wieder verkaufsfähig ohne Qualitätsprüfung).
+// Fehlender/unbekannter Statuswert (z.B. älterer Export ohne Status-Spalte,
+// oder ein hier noch nicht erfasster MRPeasy-Wert) wird bewusst NICHT
+// ausgeschlossen (fail-open): sonst würde ein fehlendes Status-Feld den
+// gesamten Bestand fälschlich auf 0 setzen — ein schlimmerer Fehler als der
+// ursprüngliche. Die erwartete Menge der "Geplant"/"Angefordert"-Fälle wird
+// bereits korrekt und separat als erwartete Produktionsmenge über den
+// Fertigungsauftrags-Import geführt (moOpenQtyGeneralOf/moOpenQtyCoOf) bzw.
+// als Einkaufs-Zulauf (einkauf.incomingKg) — ohne diesen Ausschluss zählte
+// sie zusätzlich als physischer Bestand, also doppelt.
+const UNCONFIRMED_LOT_STATUSES = new Set([
+  'geplant', 'angefordert', 'abgebrochen',
+  'rma wartet auf die qualitätsprüfung', 'rma wartet auf reparatur',
+  'rma versandfertig', 'rma zurückgegeben',
+]);
 function isLotPlanned(l) {
-  return (l.status || '').trim().toLowerCase() === 'geplant';
+  return UNCONFIRMED_LOT_STATUSES.has((l.status || '').trim().toLowerCase());
 }
 
-// Pro SKU die abgelaufene, die gesperrte UND die geplante (noch nicht
-// physisch vorhandene) Menge aus dem Chargen-Import (stock-lots.json),
-// analog zum Stock-Import (/api/upload-stock): "Amazon FBA" wird komplett
-// ignoriert (keine Chargen-Sicht bei Amazon möglich, Sellerboard liefert
-// keine MHD-Daten), alles andere (Main site, "Transit Amazon" falls doch
-// noch im Export, Lagerorte etc.) zählt als Main-Bestand. Gesperrte Chargen
-// (isLotBlocked) sind separat ausgewiesen, weil sie nicht abgelaufen sein
-// müssen (David-Vorgabe 28.11.2026: gesperrte Bestände dürfen nicht
-// automatisch reserviert/verplant werden). Eine geplante Charge wird VOR
-// den anderen beiden Prüfungen aussortiert — Status "Geplant" entscheidet
-// unabhängig vom (bei einer noch nicht eingegangenen Charge ohnehin meist
+// Pro SKU die abgelaufene, die gesperrte UND die nicht bestätigte (noch
+// nicht physisch vorhandene/verwendbare, siehe isLotPlanned) Menge aus dem
+// Chargen-Import (stock-lots.json), analog zum Stock-Import
+// (/api/upload-stock): "Amazon FBA" wird komplett ignoriert (keine
+// Chargen-Sicht bei Amazon möglich, Sellerboard liefert keine MHD-Daten),
+// alles andere (Main site, "Transit Amazon" falls doch noch im Export,
+// Lagerorte etc.) zählt als Main-Bestand. Gesperrte Chargen (isLotBlocked)
+// sind separat ausgewiesen, weil sie nicht abgelaufen sein müssen
+// (David-Vorgabe 28.11.2026: gesperrte Bestände dürfen nicht automatisch
+// reserviert/verplant werden). Eine nicht bestätigte Charge (isLotPlanned)
+// wird VOR den anderen beiden Prüfungen aussortiert — der Status
+// entscheidet unabhängig vom (bei einer solchen Charge ohnehin meist
 // leeren) Verfallsdatum oder Lagerort.
 function computeExpiredStockMaps() {
   const lots  = (loadStockLots().lots) || {};
@@ -2118,9 +2140,10 @@ async function buildBuybackData(reqDays, excludeFamilies) {
   // Definition mit der Wochenplanung, David-Vorgabe 28.11.2026: gesperrte
   // Ware darf nirgends automatisch verplant werden — Buyback eingeschlossen).
   const today = new Date(); today.setHours(0, 0, 0, 0);
-  // "Geplant" ebenfalls nicht rückgabefähig: der erwartete Output eines noch
-  // offenen Fertigungsauftrags ist physisch nicht da (David-Vorgabe
-  // 16.12.2026, dieselbe zentrale Chargenstatus-Prüfung wie überall sonst).
+  // Nicht bestätigte Chargenstatus (Geplant/Angefordert/Abgebrochen/RMA)
+  // ebenfalls nicht rückgabefähig — physisch nicht da bzw. nicht
+  // verwendbar (David-Vorgabe 16.12.2026, dieselbe zentrale
+  // Chargenstatus-Prüfung wie überall sonst).
   const isLotValid = (l) => !isLotExpired(l, today) && !isLotBlocked(l) && !isLotPlanned(l);
   const expiredStock = computeExpiredStockMaps();
 
@@ -2736,9 +2759,10 @@ app.get('/api/lagerbestand', async (req, res) => {
     const partsData    = loadParts();
     const partsMap     = partsData.mapping || {};
     const skuTargets   = loadSkuTargets();
-    // Geplante (noch nicht physisch vorhandene), abgelaufene und gesperrte
-    // Chargen gehören nicht zum verfügbaren Bestand — dieselbe zentrale
-    // Bereinigung wie in /api/wochenplanung (David-Vorgabe 16.12.2026).
+    // Nicht bestätigte (Geplant/Angefordert/Abgebrochen/RMA), abgelaufene
+    // und gesperrte Chargen gehören nicht zum verfügbaren Bestand —
+    // dieselbe zentrale Bereinigung wie in /api/wochenplanung
+    // (David-Vorgabe 16.12.2026).
     const expiredStock = computeExpiredStockMaps();
 
     // Shopify Demand (optional — graceful wenn nicht verbunden)
