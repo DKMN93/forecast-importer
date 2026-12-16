@@ -2933,7 +2933,14 @@ async function buildWochenplanungData(reqDays) {
     // FBA-Sellerboard-Zahlen abgesichert, siehe dort).
     const expiredStock  = computeExpiredStockMaps();
     const mainExcludedOf = sku => (expiredStock.main[sku] || 0) + (expiredStock.blocked[sku] || 0);
-    const mainAvailOf   = sku => Math.max(0, ((mainItems[sku] || {}).available || 0) - mainExcludedOf(sku));
+    // Kein Floor bei 0: ein negativer MRPeasy-"Verfügbar"-Wert (oversold/
+    // Fehlbestand gegen einen bereits bestätigten, noch nicht gedeckten
+    // Kundenauftrag) ist ein echtes Bedarfssignal und darf nicht verloren
+    // gehen (David-Vorgabe 16.12.2026, Fall CO10570/DL-ME-PL-9). Jede
+    // Verwendungsstelle klemmt das jeweilige ENDERGEBNIS (rawNeed, buyKg,
+    // sendableNow, …) ohnehin schon selbst auf 0 — hier zu klemmen würde
+    // den Fehlbestand nur vorher unsichtbar machen, nicht ihn vermeiden.
+    const mainAvailOf   = sku => ((mainItems[sku] || {}).available || 0) - mainExcludedOf(sku);
     const mainExpiredOf = sku => expiredStock.main[sku] || 0;
     const mainBlockedOf = sku => expiredStock.blocked[sku] || 0;
 
@@ -3020,8 +3027,17 @@ async function buildWochenplanungData(reqDays) {
       // wenn die Rohware hier manuell als wiederkehrender B2B-Bedarf freige-
       // geben ist — sonst bleibt direct9Kg nur informativ sichtbar und fließt
       // NICHT in totalProdKg ein (Default: kein prognostizierter B2B-Puffer).
+      // Bereits bestätigter Fehlbedarf (Pool schon vor Zielbestandsrechnung
+      // negativ, z.B. offener/"Nicht gebucht"-Kundenauftrag direkt auf das
+      // -9-Gebinde, MRPeasy "Verfügbar" < 0) ist kein Forecast/keine
+      // vorsorgliche Zielmenge, sondern ein konkret schon existierender
+      // Auftrag — der zählt IMMER zum Einkauf, unabhängig von der B2B-
+      // Freigabe (die nur die velocity-basierte Zielmenge gated). Kein
+      // Doppelzählen: dieselbe Zahl fließt nur hier, nicht nochmal über
+      // poolKgForBuy/leftoverUnits9 (die bei negativem Pool bereits 0 sind).
+      const fehlbedarf9Stk     = Math.max(0, -pool9StkEquiv);
       const direct9Freigegeben = b2bFreigegebenSet.has(rohInfo.rohwareNr);
-      const direct9KgEffective = direct9Freigegeben ? direct9Kg : 0;
+      const direct9KgEffective = direct9Freigegeben ? direct9Kg : fehlbedarf9Stk * sackKg;
       // Rest des -9-äquivalenten Bestands, der nicht schon für den eigenen
       // -9-Zielbestand gebunden ist, steht für FBM/FBA-Produktion zur
       // Verfügung — ein ungenutzter voller -9-Sack/Charge kann jederzeit

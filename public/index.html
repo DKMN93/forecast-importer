@@ -816,6 +816,13 @@ function showExplorerTab(name) {
 async function init() {
   try {
     const cfg = await api('/config');
+    // Ein zentraler Standardwert fuer den Berechnungszeitraum (David-Vorgabe
+    // 16.12.2026): die Oberflaeche uebernimmt beim Start den serverseitigen
+    // Standard (cfg.forecastDays), statt einen eigenen, separat gepflegten
+    // Default zu hartcodieren — sonst koennen Wochenplan-Ansicht und der
+    // tageparameterlose Cowork-Export (/api/export/cowork-plan) auseinander-
+    // laufen, obwohl beide dieselbe buildWochenplanungData()-Logik nutzen.
+    selectedDays = parseInt(cfg.forecastDays) || 90;
     updateConnectionDots(cfg.configured);
     if (cfg.deployedAt) {
       const d = new Date(cfg.deployedAt);
