@@ -2904,15 +2904,24 @@ async function buildWochenplanungData(reqDays) {
       return overrideDays ? overrideDays / 7 : fallbackWeeks;
     };
     const today        = new Date(); today.setHours(0, 0, 0, 0);
-    // Offene MOs mit Kundenauftrags-Bezug NICHT zusätzlich von rawNeed abziehen:
-    // die zugehörige Menge hat "Verfügbar" (current) bereits beim Buchen des
-    // Auftrags verlassen — sie nochmal hier abzuziehen würde denselben Bedarf
-    // doppelt gutschreiben. Nur MOs OHNE CO-Bezug (reine Lagerauffüllung aus
-    // einem früheren Wochenlauf) gelten als zusätzlicher, bereits gedeckter
-    // Puffer. Die CO-Menge selbst bleibt sichtbar (Backlog-Priorität 1).
+    // Offene MOs: nur die NICHT kundengebundene Restmenge gilt als erwarteter
+    // freier Bestand (David-Vorgabe 16.12.2026). Live in MRPeasy geprüft: ein
+    // Kundenauftrag, der aus einem MO bedient wird, senkt NICHT "Verfügbar"
+    // (current), sondern nur "Erwartet, verfügbar" — die kundengebundene Menge
+    // ist also weder Bedarf in current noch freier Zulauf. Beispiel: MO 150 Stk,
+    // davon 1 Stk für einen Kundenauftrag → 149 Stk frei erwartet, die nicht
+    // erneut vorgeschlagen werden. Ein reiner Kunden-MO (Menge = CO-Menge) hat
+    // 0 Stk frei. Die CO-Menge je MO steht in der Spalte "Kundenaufträge"
+    // ("CO06123 1 Stk.", je Auftrag eine Zeile); ist dort keine Stückzahl
+    // lesbar, gilt der ganze MO als kundengebunden (wie bis 16.12.2026).
     const moOrdersOf        = sku => (moOpen[sku] || {}).orders || [];
-    const moOpenQtyGeneralOf = sku => moOrdersOf(sku).filter(o => !o.co).reduce((s, o) => s + o.menge, 0);
-    const moOpenQtyCoOf      = sku => moOrdersOf(sku).filter(o => o.co).reduce((s, o) => s + o.menge, 0);
+    const moCoStk           = o => {
+      if (!o.co) return 0;
+      const stk = [...String(o.co).matchAll(/(\d+(?:[.,]\d+)?)\s*Stk/g)].reduce((s, m) => s + parseFloat(m[1].replace(',', '.')), 0);
+      return stk > 0 ? Math.min(o.menge, stk) : o.menge;
+    };
+    const moOpenQtyGeneralOf = sku => moOrdersOf(sku).reduce((s, o) => s + Math.max(0, o.menge - moCoStk(o)), 0);
+    const moOpenQtyCoOf      = sku => moOrdersOf(sku).reduce((s, o) => s + moCoStk(o), 0);
     const moHasCoOf          = sku => moOrdersOf(sku).some(o => !!o.co);
 
     // Abgelaufene UND gesperrte Chargen dürfen nirgends als verfügbar gelten
@@ -3048,11 +3057,10 @@ async function buildWochenplanungData(reqDays) {
         const tierFallbackWeeks = velocityPW >= minVelocityForStock ? targetWeeks : adHocFbmTargetWeeks;
         const targetStk   = Math.ceil(velocityPW * targetWeeksFor(sku, tierFallbackWeeks));
         const current     = mainAvailOf(sku);
-        // Bereits offene, noch nicht fertige MOs ohne Kundenauftrags-Bezug
-        // (reine Lagerauffüllung aus einem früheren Wochenlauf) decken einen
+        // Die freie (nicht kundengebundene) Restmenge offener MOs deckt einen
         // Teil des Bedarfs bereits ab — ohne das würde ein erneuter Wochenlauf
-        // dieselbe Menge nochmal vorschlagen. CO-gebundene MOs zählen hier
-        // NICHT mit (siehe moOpenQtyGeneralOf oben, Begründung dort).
+        // dieselbe Menge nochmal vorschlagen. Kundengebundene Mengen zählen
+        // hier NICHT mit (siehe moOpenQtyGeneralOf oben, Begründung dort).
         const moQtyGeneral = moOpenQtyGeneralOf(sku);
         const moQtyCo      = moOpenQtyCoOf(sku);
         // Math.ceil: current/moQtyGeneral können bei MRPeasy fractional sein
@@ -3146,14 +3154,17 @@ async function buildWochenplanungData(reqDays) {
         const enRoute      = Math.max(0, (trData.shipped || 0) - (trData.received || 0));
         const atFba        = (fbaItem.fbaStock || 0) + (fbaItem.fbaReserved || 0);
         const effRec       = Math.max(0, recommendation - atFba - enRoute);
-        // Offene, noch nicht fertige MOs ohne Kundenauftragsbezug (reine
-        // Lagerauffüllung) decken einen Teil des FBA-Bedarfs schon ab — sonst
-        // würde ein erneuter Wochenlauf dieselbe Menge nochmal vorschlagen,
-        // solange die alte MO noch läuft. Gleiches Prinzip wie bei der FBM-
-        // Produktion oben (moOpenQtyGeneralOf), CO-gebundene MOs bewusst nicht
-        // mitgerechnet (die sind für einen Kundenauftrag reserviert, nicht
-        // für den allgemeinen FBA-Puffer).
-        const effRecNetted = Math.max(0, effRec - moOpenQtyGeneralOf(primarySku));
+        // Die freie Restmenge offener MOs (moOpenQtyGeneralOf, ohne kunden-
+        // gebundene Mengen) deckt einen Teil des FBA-Bedarfs schon ab — aber
+        // nur der Teil, den nicht schon die FBM-Lücke dieser SKU oben ver-
+        // braucht hat (David-Vorgabe 16.12.2026: offene Produktionsmengen
+        // nicht doppelt verrechnen; vorher wurde dieselbe MO-Menge FBM UND FBA
+        // voll gutgeschrieben). Der von FBA genutzte Teil wird unten bei der
+        // FBM-Nachkorrektur wieder abgezogen (fbaMoGenutztBySku).
+        const fbmLueckeVorFba = fbmProd5 ? Math.max(0, fbmProd5.target - fbmProd5.current) : 0;
+        const moRestFuerFba   = Math.max(0, moOpenQtyGeneralOf(primarySku) - fbmLueckeVorFba);
+        const effRecNetted = Math.max(0, effRec - moRestFuerFba);
+        const moGenutztFba = Math.min(moRestFuerFba, effRec);
         // Ganzzahlig: sendNow abgerundet (nie mehr versenden als sicher auf
         // Lager ist), newProd deckt den Rest danach ab (ggf. 1 Stk. mehr).
         const sendNow      = Math.floor(Math.min(sendableNow, effRecNetted));
@@ -3187,6 +3198,7 @@ async function buildWochenplanungData(reqDays) {
           effRec,
           sendNow,
           newProd,
+          moGenutztFba,
           urgent,
           fbmMinQty:    +fbmMinQty.toFixed(1),
           fbmMinSource: art && art.minQty > 0 ? 'mrpeasy' : 'fallback',
@@ -3219,7 +3231,8 @@ async function buildWochenplanungData(reqDays) {
       const fwDemontageCutoff = new Date(today);
       fwDemontageCutoff.setDate(fwDemontageCutoff.getDate() + MHD_EXTEND_MONTHS * 30.44);
       const fbaSendNowBySku = {};
-      for (const x of fbaResults) fbaSendNowBySku[x.skuBase] = x.sendNow;
+      const fbaMoGenutztBySku = {};
+      for (const x of fbaResults) { fbaSendNowBySku[x.skuBase] = x.sendNow; fbaMoGenutztBySku[x.skuBase] = x.moGenutztFba || 0; }
 
       // FBM-Produktionsbedarf gegen den FBA-Versand dieser Woche nachkorrigieren
       // (David-Vorgabe 28.11.2026): Die FBM-Schleife oben lief VOR der FBA-
@@ -3229,13 +3242,16 @@ async function buildWochenplanungData(reqDays) {
       // rohe Schnappschuss-Zahl (die braucht z.B. die Fertigwarendemontage
       // weiter oben unverändert für ihre eigene, bereits korrekte Subtraktion)
       // — rawNeed/prodNeed/Füllstunden/Reichweite werden auf den tatsächlich
-      // für FBM verbleibenden Bestand umgerechnet.
+      // für FBM verbleibenden Bestand umgerechnet. Gleiches gilt für die freie
+      // MO-Restmenge: der schon dem FBA-Bedarf gutgeschriebene Teil
+      // (fbaMoGenutztBySku) steht FBM nicht noch einmal zur Verfügung.
       for (const p of fbmProduction) {
         const fbaReserviert = fbaSendNowBySku[p.sku] || 0;
         if (fbaReserviert <= 0) continue;
         const currentAfterFba = Math.max(0, p.current - fbaReserviert);
         p.currentAfterFba = currentAfterFba;
-        p.rawNeed = Math.ceil(Math.max(0, p.target - currentAfterFba - p.moOpenQtyGeneral));
+        const moFreiFuerFbm = Math.max(0, p.moOpenQtyGeneral - (fbaMoGenutztBySku[p.sku] || 0));
+        p.rawNeed = Math.ceil(Math.max(0, p.target - currentAfterFba - moFreiFuerFbm));
         p.prodNeed = p.rawNeed;
         p.fuellstunden = p.fuellrateProStunde > 0 ? +(p.rawNeed / p.fuellrateProStunde).toFixed(2) : null;
         p.reichweiteWochen = p.velocityPW > 0 ? +(currentAfterFba / p.velocityPW).toFixed(1) : null;
@@ -3486,8 +3502,9 @@ async function buildWochenplanungData(reqDays) {
         const kritischeReichweite = p.reichweiteWochen !== null && p.reichweiteWochen < targetWeeksFor(p.sku);
         const prioritaet = p.hatKundenauftrag ? 1 : (istSchnelldreher && kritischeReichweite) ? 2 : 4;
 
-        // bereitsOffenStk/offeneMoNummern = schon als MO angelegt — NICHT
-        // erneut anlegen (siehe Rückmeldung). neuAnzulegenStk ist davon
+        // bereitsOffenStk/offeneMoNummern = kundengebundene Menge in schon
+        // angelegten MOs — NICHT erneut anlegen (siehe Rückmeldung); deren
+        // freie Restmenge ist bereits in prodNeed abgezogen. neuAnzulegenStk ist davon
         // unabhängig der tatsächliche, noch fehlende Produktionsbedarf
         // (rawNeed berücksichtigt moOpenQtyCo bewusst nicht, s.o. bei dessen
         // Berechnung) — beide Zahlen bleiben getrennt sichtbar, damit der
@@ -3500,6 +3517,7 @@ async function buildWochenplanungData(reqDays) {
         produktionsbacklog.push({
           prioritaet,
           familyKey:    f.familyKey,
+          rohwareNr:    f.rohwareNr,
           rohwareName:  f.rohwareName,
           sku:          p.sku,
           bereitsOffenStk,
@@ -3522,6 +3540,7 @@ async function buildWochenplanungData(reqDays) {
           produktionsbacklog.push({
             prioritaet:   x.urgent ? 3 : 4,
             familyKey:    f.familyKey,
+            rohwareNr:    f.rohwareNr,
             rohwareName:  f.rohwareName,
             sku:          x.skuBase,
             bereitsOffenStk: 0,
@@ -3561,6 +3580,7 @@ async function buildWochenplanungData(reqDays) {
     const produktionsbacklogMerged = [...mergedBySku.values()].map(m => ({
       prioritaet:   m.prioritaet,
       familyKey:    m.familyKey,
+      rohwareNr:    m.rohwareNr,
       rohwareName:  m.rohwareName,
       sku:          m.sku,
       bereitsOffenStk: m.bereitsOffenStk,
@@ -3578,7 +3598,7 @@ async function buildWochenplanungData(reqDays) {
     // freie, demontierbare -9-Originalgebinde, OHNE erwarteten Wareneingang,
     // siehe dortige Berechnung) für die neu anzulegenden Mengen? Allokation in
     // der bereits bestehenden Prioritätsreihenfolge (Kundenauftrag zuerst),
-    // ein gemeinsamer, pro Familie fortlaufend abnehmender Pool-Zähler
+    // ein gemeinsamer, pro A-Rohware fortlaufend abnehmender Pool-Zähler
     // verhindert, dass mehrere Vorschläge dieselbe Rohware doppelt verplanen.
     // Bereits als MO angelegte Mengen (bereitsOffenStk) sind davon unberührt
     // — deren Material ist in MRPeasy schon gegen die jeweilige MO gebucht/
@@ -3586,19 +3606,34 @@ async function buildWochenplanungData(reqDays) {
     // Rohkilo je Stück = Nettofüllgewicht (weightKg), dieselbe Näherung wie
     // überall sonst in der Einkaufs-/Bedarfsrechnung (keine echte Stückliste
     // im Datenmodell vorhanden) — bewusst keine neue, zweite Umrechnung.
-    const familyPoolByKey = new Map(families.map(f => [f.familyKey, f.poolKg]));
+    // Ein Pool je tatsächlicher A-Artikelnummer (David-Vorgabe 16.12.2026):
+    // nutzen mehrere Produktfamilien dieselbe A-Rohware (z.B. XANTH-FP und
+    // XANTH-PL → A00026), zählt deren lose Rohware nur EINMAL; die freien
+    // -9-Originalgebinde aller dieser Familien kommen hinzu. Ohne A-Nummer
+    // bleibt es beim Pool der Familie.
+    const poolKeyOf = x => x.rohwareNr || ('FAM:' + x.familyKey);
+    const rohwarePoolByKey = new Map();
+    for (const f of families) {
+      const k = poolKeyOf(f);
+      const sack9Kg = (f.sack9Stock || 0) * (f.sackKg || 0);
+      const r = rohwarePoolByKey.get(k) || { rawKg: f.rawKg || 0, sack9Kg: 0 };
+      r.sack9Kg += sack9Kg;
+      rohwarePoolByKey.set(k, r);
+    }
     const familyIncomingByKey = new Map(families.map(f => [f.familyKey, f.einkauf.incomingKg]));
-    const familyPoolRemaining = new Map();
+    const rohwarePoolRemaining = new Map();
     for (const m of produktionsbacklogMerged) {
-      if (!familyPoolRemaining.has(m.familyKey)) {
-        familyPoolRemaining.set(m.familyKey, familyPoolByKey.get(m.familyKey) || 0);
+      const k = poolKeyOf(m);
+      if (!rohwarePoolRemaining.has(k)) {
+        const r = rohwarePoolByKey.get(k) || { rawKg: 0, sack9Kg: 0 };
+        rohwarePoolRemaining.set(k, r.rawKg + r.sack9Kg);
       }
-      const remainingBefore = familyPoolRemaining.get(m.familyKey);
+      const remainingBefore = rohwarePoolRemaining.get(k);
       const benoetigteRohwareKg = +(m.neuAnzulegenStk * m.weightKg).toFixed(2);
       const produzierbareKg = Math.max(0, Math.min(benoetigteRohwareKg, remainingBefore));
       const produzierbareStk = m.weightKg > 0 ? Math.min(m.neuAnzulegenStk, Math.floor(produzierbareKg / m.weightKg + 1e-9)) : m.neuAnzulegenStk;
       const nichtProduzierbareStk = Math.max(0, m.neuAnzulegenStk - produzierbareStk);
-      familyPoolRemaining.set(m.familyKey, Math.max(0, remainingBefore - produzierbareKg));
+      rohwarePoolRemaining.set(k, Math.max(0, remainingBefore - produzierbareKg));
 
       m.geplanterBedarfStk = m.neuAnzulegenStk;
       m.produzierbareStk = produzierbareStk;
