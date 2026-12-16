@@ -240,6 +240,11 @@ app.get('/api/dashboard', async (req, res) => {
 
     const artData  = loadArticles();
     const artItems = artData.items || {};
+    // Geplante (noch nicht physisch vorhandene), abgelaufene und gesperrte
+    // Chargen gehören nicht zum verfügbaren Bestand — dieselbe zentrale
+    // Bereinigung wie in /api/wochenplanung (David-Vorgabe 16.12.2026).
+    const expiredStock = computeExpiredStockMaps();
+    const availOf = nr => ((artItems[nr] || {}).available || 0) - excludedStockOf(expiredStock, nr);
 
     // Aggregation per SKU
     const skuMap = {};
@@ -259,11 +264,11 @@ app.get('/api/dashboard', async (req, res) => {
 
     // Lager-Alerts: Artikel unter Mindestbestand (based on available, not inStock)
     const stockAlerts = Object.values(artItems)
-      .filter(a => a.minQty > 0 && (a.available || 0) < a.minQty)
+      .filter(a => a.minQty > 0 && availOf(a.nr) < a.minQty)
       .map(a => ({
         nr: a.nr, name: a.name, group: a.group, unit: a.unit,
-        inStock: a.inStock, available: a.available, minQty: a.minQty,
-        deficit: +(a.minQty - (a.available || 0)).toFixed(1)
+        inStock: a.inStock, available: availOf(a.nr), minQty: a.minQty,
+        deficit: +(a.minQty - availOf(a.nr)).toFixed(1)
       }))
       .sort((a, b) => (b.deficit / b.minQty) - (a.deficit / a.minQty));
 
@@ -273,7 +278,7 @@ app.get('/api/dashboard', async (req, res) => {
         const art = artItems[s.sku];
         if (!art) return false;
         const avgPM = s.qty / months;
-        const rw = avgPM > 0 ? (art.available || 0) / avgPM : 99;
+        const rw = avgPM > 0 ? availOf(s.sku) / avgPM : 99;
         return rw < targetMonths;
       }).length;
 
@@ -286,12 +291,12 @@ app.get('/api/dashboard', async (req, res) => {
     // Langsamdreher: nur Fertigware mit Bestand, wo Reichweite nicht berechenbar
     // oder > 2× Ziel-Reichweite. Rohstoffe + Verpackung werden ausgeschlossen.
     const deadStock = Object.values(artItems)
-      .filter(a => a.group === 'Fertigware' && (a.available || 0) > 0)
+      .filter(a => a.group === 'Fertigware' && availOf(a.nr) > 0)
       .map(a => {
         const s      = skuMap[a.nr];
         const avgPM  = s ? s.qty / months : 0;
-        const rw     = avgPM > 0 ? +((a.available || 0) / avgPM).toFixed(1) : null;
-        return { nr: a.nr, name: a.name, inStock: a.inStock, available: a.available, unit: a.unit, avgPM: +avgPM.toFixed(1), reichweite: rw };
+        const rw     = avgPM > 0 ? +(availOf(a.nr) / avgPM).toFixed(1) : null;
+        return { nr: a.nr, name: a.name, inStock: a.inStock, available: availOf(a.nr), unit: a.unit, avgPM: +avgPM.toFixed(1), reichweite: rw };
       })
       .filter(a => a.reichweite === null || a.reichweite > targetMonths * 2)
       .sort((a, b) => (b.reichweite ?? 9999) - (a.reichweite ?? 9999))
@@ -311,7 +316,7 @@ app.get('/api/dashboard', async (req, res) => {
       klassenMap[kl].beutelVerkauft += s.qty;
       const avgPerMonth = s.qty / months;
       const sollBestand = avgPerMonth * targetMonths;
-      const deficit = Math.max(0, Math.ceil(sollBestand - (art.available || 0)));
+      const deficit = Math.max(0, Math.ceil(sollBestand - availOf(sku)));
       klassenMap[kl].zuProduzieren += deficit;
       klassenMap[kl].zielbestand   += Math.ceil(sollBestand);
     }
@@ -731,6 +736,7 @@ app.post('/api/upload-stock-lots', upload.single('file'), (req, res) => {
     const iLagerort    = idx('Lagerort');
     const iStock       = idx('Auf Lager');
     const iAvail       = idx('Verfügbar');
+    const iStatus      = idx('Status');
     const iExpiry      = idx('Verfallsdatum');
     const iMhd         = idx('Mindestens haltbar bis (MHD)');
     const iLieferantNr = idx('Lieferantennummer');
@@ -740,7 +746,7 @@ app.post('/api/upload-stock-lots', upload.single('file'), (req, res) => {
     if (iSku === -1 || iStock === -1) return res.status(400).json({ error: 'Unbekanntes Format – Artikelnr. oder Auf Lager nicht gefunden' });
 
     const pf = parseNumberRobust;
-    const lots = {}; // Artikelnr. → [ { charge, standort, lagerort, aufLager, verfuegbar, verfallsdatum, mhd, lieferant, lieferantennummer, actMatchingId } ]
+    const lots = {}; // Artikelnr. → [ { charge, standort, lagerort, aufLager, verfuegbar, status, verfallsdatum, mhd, lieferant, lieferantennummer, actMatchingId } ]
 
     for (let i = 1; i < lines.length; i++) {
       const cols     = parseRow(lines[i]);
@@ -756,6 +762,10 @@ app.post('/api/upload-stock-lots', upload.single('file'), (req, res) => {
         lagerort:          iLagerort >= 0 ? (cols[iLagerort] || '') : '',
         aufLager,
         verfuegbar:        iAvail  >= 0 ? pf(cols[iAvail]) : aufLager,
+        // Chargenstatus (z.B. "Empfangen", "Geplant", "RMA zurückgegeben") —
+        // "Geplant" = erwarteter Output eines noch offenen Fertigungsauftrags,
+        // physisch noch nicht da, siehe isLotPlanned/computeExpiredStockMaps.
+        status:            iStatus >= 0 ? (cols[iStatus] || '') : '',
         verfallsdatum:     iExpiry >= 0 ? (cols[iExpiry] || '') : '',
         mhd:               iMhd    >= 0 ? (cols[iMhd] || '')    : '',
         lieferant:         iLieferant   >= 0 ? (cols[iLieferant]   || '') : '',
@@ -1805,22 +1815,45 @@ function isLotBlocked(l) {
   return where.includes('sperr') || where.includes('quarantän');
 }
 
-// Pro SKU die abgelaufene UND die gesperrte Menge aus dem Chargen-Import
-// (stock-lots.json), analog zum Stock-Import (/api/upload-stock): "Amazon
-// FBA" wird komplett ignoriert (keine Chargen-Sicht bei Amazon möglich,
-// Sellerboard liefert keine MHD-Daten), alles andere (Main site, "Transit
-// Amazon" falls doch noch im Export, Lagerorte etc.) zählt als Main-Bestand.
-// Gesperrte Chargen (isLotBlocked) sind separat ausgewiesen, weil sie nicht
-// abgelaufen sein müssen (David-Vorgabe 28.11.2026: gesperrte Bestände
-// dürfen nicht automatisch reserviert/verplant werden).
+// Chargenstatus "Geplant" (MRPeasy-Chargenexport, Spalte "Status"): der
+// erwartete Output eines noch offenen Fertigungsauftrags ("Quelle" zeigt die
+// MO-Nummer) — MRPeasy weist dessen Menge schon in "Auf Lager"/"Verfügbar"
+// aus, obwohl physisch noch nichts eingegangen/produziert wurde (David-
+// Vorgabe 16.12.2026, Fund beim ersten produktiven Wochenlauf: Vitamin C,
+// Fruktose, Glycin u.a. dadurch fälschlich als sofort produzierbar gezeigt).
+// Diese Menge wird bereits korrekt und separat als erwartete Produktions-
+// menge über den Fertigungsauftrags-Import geführt (moOpenQtyGeneralOf/
+// moOpenQtyCoOf) — ohne Ausschluss hier zählte sie zusätzlich als
+// physischer Bestand, also doppelt.
+function isLotPlanned(l) {
+  return (l.status || '').trim().toLowerCase() === 'geplant';
+}
+
+// Pro SKU die abgelaufene, die gesperrte UND die geplante (noch nicht
+// physisch vorhandene) Menge aus dem Chargen-Import (stock-lots.json),
+// analog zum Stock-Import (/api/upload-stock): "Amazon FBA" wird komplett
+// ignoriert (keine Chargen-Sicht bei Amazon möglich, Sellerboard liefert
+// keine MHD-Daten), alles andere (Main site, "Transit Amazon" falls doch
+// noch im Export, Lagerorte etc.) zählt als Main-Bestand. Gesperrte Chargen
+// (isLotBlocked) sind separat ausgewiesen, weil sie nicht abgelaufen sein
+// müssen (David-Vorgabe 28.11.2026: gesperrte Bestände dürfen nicht
+// automatisch reserviert/verplant werden). Eine geplante Charge wird VOR
+// den anderen beiden Prüfungen aussortiert — Status "Geplant" entscheidet
+// unabhängig vom (bei einer noch nicht eingegangenen Charge ohnehin meist
+// leeren) Verfallsdatum oder Lagerort.
 function computeExpiredStockMaps() {
   const lots  = (loadStockLots().lots) || {};
   const today = new Date(); today.setHours(0, 0, 0, 0);
   const main = {};
   const blocked = {};
+  const planned = {};
   for (const [sku, lotArr] of Object.entries(lots)) {
     for (const l of lotArr) {
       if (l.standort === 'Amazon FBA') continue;
+      if (isLotPlanned(l)) {
+        planned[sku] = (planned[sku] || 0) + (l.verfuegbar || 0);
+        continue;
+      }
       if (isLotBlocked(l) && !isLotExpired(l, today)) {
         blocked[sku] = (blocked[sku] || 0) + (l.verfuegbar || 0);
         continue;
@@ -1829,7 +1862,19 @@ function computeExpiredStockMaps() {
       main[sku] = (main[sku] || 0) + (l.verfuegbar || 0);
     }
   }
-  return { main, blocked };
+  return { main, blocked, planned };
+}
+
+// Zentrale, von jeder Verbrauchsstelle (Wochenplanung UND die älteren
+// Einzelansichten FBA-Planung/Aktive Artikel/Lagerbestand) gemeinsam
+// genutzte Bereinigung des MRPeasy-"Verfügbar"-Werts um abgelaufene,
+// gesperrte und geplante (noch nicht physisch vorhandene) Mengen. Kein
+// Floor bei 0: ein negativer Rest ist ein echtes, bereits bestätigtes
+// Bedarfssignal (offener, ungedeckter Kundenauftrag) und darf nicht
+// verloren gehen — jede Verwendungsstelle klemmt ihr eigenes Endergebnis
+// (rawNeed, buyKg, sendableNow, …) ohnehin schon selbst auf 0.
+function excludedStockOf(expiredStock, sku) {
+  return (expiredStock.main[sku] || 0) + (expiredStock.blocked[sku] || 0) + (expiredStock.planned[sku] || 0);
 }
 
 app.post('/api/upload-purchase-orders', upload.single('file'), (req, res) => {
@@ -2073,17 +2118,21 @@ async function buildBuybackData(reqDays, excludeFamilies) {
   // Definition mit der Wochenplanung, David-Vorgabe 28.11.2026: gesperrte
   // Ware darf nirgends automatisch verplant werden — Buyback eingeschlossen).
   const today = new Date(); today.setHours(0, 0, 0, 0);
-  const isLotValid = (l) => !isLotExpired(l, today) && !isLotBlocked(l);
+  // "Geplant" ebenfalls nicht rückgabefähig: der erwartete Output eines noch
+  // offenen Fertigungsauftrags ist physisch nicht da (David-Vorgabe
+  // 16.12.2026, dieselbe zentrale Chargenstatus-Prüfung wie überall sonst).
+  const isLotValid = (l) => !isLotExpired(l, today) && !isLotBlocked(l) && !isLotPlanned(l);
+  const expiredStock = computeExpiredStockMaps();
 
   const candidates = [];
   for (const [prefix, rohInfo] of Object.entries(partsMap)) {
     const nr       = rohInfo.rohwareNr;
     const rawArt   = artItems[nr];
-    const rawKg    = rawArt ? (rawArt.available || 0) : 0;
+    const rawKg    = (rawArt ? (rawArt.available || 0) : 0) - excludedStockOf(expiredStock, nr);
     const sack9Sku = prefix + '-9';
     const sack9Art = artItems[sack9Sku];
     const sackKg   = sack9Art ? (sack9Art.weightKg || 25) : 25;
-    const pool9Stk = sack9Art ? (sack9Art.available || 0) : 0;
+    const pool9Stk = (sack9Art ? (sack9Art.available || 0) : 0) - excludedStockOf(expiredStock, sack9Sku);
     const poolKg   = rawKg + pool9Stk * sackKg;
     if (poolKg <= 0) continue;
     if (excluded.has(prefix)) { excludedFamiliesHit.push(prefix); continue; }
@@ -2520,6 +2569,10 @@ app.get('/api/fba-planung', (req, res) => {
     const artItems     = artData.items || {};
     const shipData     = loadFbaShipments();
     const inTransit    = shipData.inTransit || {};
+    // Geplante (noch nicht physisch vorhandene), abgelaufene und gesperrte
+    // Chargen gehören nicht zum verfügbaren Main-Bestand — dieselbe zentrale
+    // Bereinigung wie in /api/wochenplanung (David-Vorgabe 16.12.2026).
+    const expiredStock = computeExpiredStockMaps();
 
     // Datenbasis (eine Quelle pro Lager):
     // MRPeasy "Main site"      → mainItems (FBM-Fertigware + Rohware, FNSKU-Label
@@ -2534,6 +2587,7 @@ app.get('/api/fba-planung', (req, res) => {
     for (const [skuFba, fba] of Object.entries(fbaItems)) {
       const skuBase    = skuFba.replace(/-FBA$/i, '');
       const main       = mainItems[skuBase]    || { available: 0, inStock: 0 };
+      const mainAvail  = (main.available || 0) - excludedStockOf(expiredStock, skuBase);
       const art        = artItems[skuBase]     || null;
 
       const trData       = inTransit[skuFba] || { shipped: 0, received: 0 };
@@ -2553,7 +2607,7 @@ app.get('/api/fba-planung', (req, res) => {
 
       // Aus FBM-Überbestand entnehmen?
       const fbmMinQty        = art ? (art.minQty || 0) : 0;
-      const mainOverstock    = Math.max(0, main.available - fbmMinQty);
+      const mainOverstock    = Math.max(0, mainAvail - fbmMinQty);
       const ausMainEntnehmen = Math.min(nochZuSenden, mainOverstock);
       const zuProduzierenFba = Math.max(0, nochZuSenden - ausMainEntnehmen);
 
@@ -2570,7 +2624,7 @@ app.get('/api/fba-planung', (req, res) => {
         velocity:      +velocity.toFixed(2),
         daysLeft:      fba.daysLeft,
         enRoute,                             // Sellerboard Shipments (versendet, unterwegs)
-        mainStock:     main.available,
+        mainStock:     mainAvail,
         fbmMinQty,
         mainOverstock,
         pipelineTotal: Math.round(pipelineTotal),
@@ -2615,6 +2669,7 @@ app.get('/api/active-articles', (req, res) => {
     const mainItems    = mainData.items || {};
     const fbaData      = loadFbaStock();
     const fbaItems     = fbaData.items || {};
+    const expiredStock = computeExpiredStockMaps();
 
     const result = [];
     for (const [nr, art] of Object.entries(artItems)) {
@@ -2622,7 +2677,7 @@ app.get('/api/active-articles', (req, res) => {
       const skuFba      = nr + '-FBA';
       const main        = mainItems[nr]      || { available: 0 };
       const fba         = fbaItems[skuFba]   || null;
-      const mainStock   = main.available    || 0;
+      const mainStock   = (main.available || 0) - excludedStockOf(expiredStock, nr);
       const fbaStock    = fba ? fba.fbaStock : null;
       const totalStock  = mainStock + (fbaStock || 0);
       const unterMin    = art.minQty > 0 && mainStock < art.minQty;
@@ -2681,6 +2736,10 @@ app.get('/api/lagerbestand', async (req, res) => {
     const partsData    = loadParts();
     const partsMap     = partsData.mapping || {};
     const skuTargets   = loadSkuTargets();
+    // Geplante (noch nicht physisch vorhandene), abgelaufene und gesperrte
+    // Chargen gehören nicht zum verfügbaren Bestand — dieselbe zentrale
+    // Bereinigung wie in /api/wochenplanung (David-Vorgabe 16.12.2026).
+    const expiredStock = computeExpiredStockMaps();
 
     // Shopify Demand (optional — graceful wenn nicht verbunden)
     let lineItems = [];
@@ -2739,7 +2798,9 @@ app.get('/api/lagerbestand', async (req, res) => {
       const primarySku = fam.familyKey + '-5';  // 1kg = Basiseinheit
       const fba        = fam.fbaSku ? fbaItems[fam.fbaSku] : null;
       const main       = mainItems[primarySku] || { available: 0, inStock: 0 };
+      const mainAvail  = (main.available || 0) - excludedStockOf(expiredStock, primarySku);
       const rawArt     = fam.rohwareNr ? artItems[fam.rohwareNr] : null;
+      const rawAvail   = rawArt ? (rawArt.available || 0) - excludedStockOf(expiredStock, fam.rohwareNr) : 0;
       const artTarget  = skuTargets[primarySku] || {};
       const fbmTargetWeeks = artTarget.targetMonths ? artTarget.targetMonths * 4.33 : FBM_TARGET_WEEKS;
 
@@ -2760,7 +2821,7 @@ app.get('/api/lagerbestand', async (req, res) => {
       const totalPW    = fbmTotal + fbaPerWeek;
 
       // Reichweiten
-      const mainRwWeeks = fbmTotal > 0 ? main.available / fbmTotal : null;
+      const mainRwWeeks = fbmTotal > 0 ? mainAvail / fbmTotal : null;
       const fbaDays     = fba ? fba.daysLeft : null;
 
       // Status (schlechtester Kanal bestimmt Gesamtstatus)
@@ -2777,7 +2838,7 @@ app.get('/api/lagerbestand', async (req, res) => {
         .filter(([suffix]) => suffix !== '5' && !suffix.toUpperCase().includes('FBA') && suffix !== '9')
         .map(([suffix, info]) => ({
           suffix, sku: info.sku, name: info.name, active: info.active,
-          available: (mainItems[info.sku] || {}).available || 0,
+          available: ((mainItems[info.sku] || {}).available || 0) - excludedStockOf(expiredStock, info.sku),
           unit: info.unit,
         }));
 
@@ -2789,8 +2850,8 @@ app.get('/api/lagerbestand', async (req, res) => {
         fbaSku:      fam.fbaSku || null,
         status,
         stock: {
-          rohware:  rawArt ? { sku: fam.rohwareNr, name: rawArt.name, available: rawArt.available, unit: rawArt.unit } : null,
-          main:     { available: main.available, inStock: main.inStock },
+          rohware:  rawArt ? { sku: fam.rohwareNr, name: rawArt.name, available: rawAvail, unit: rawArt.unit } : null,
+          main:     { available: mainAvail, inStock: main.inStock },
           fba:      fba ? { available: fba.fbaStock, daysLeft: fba.daysLeft, velocity: fba.velocity || 0 } : null,
         },
         demand: {
@@ -2932,7 +2993,7 @@ async function buildWochenplanungData(reqDays) {
     // Daten liefert und daher hier unverändert bleibt (wird separat über die
     // FBA-Sellerboard-Zahlen abgesichert, siehe dort).
     const expiredStock  = computeExpiredStockMaps();
-    const mainExcludedOf = sku => (expiredStock.main[sku] || 0) + (expiredStock.blocked[sku] || 0);
+    const mainExcludedOf = sku => excludedStockOf(expiredStock, sku);
     // Kein Floor bei 0: ein negativer MRPeasy-"Verfügbar"-Wert (oversold/
     // Fehlbestand gegen einen bereits bestätigten, noch nicht gedeckten
     // Kundenauftrag) ist ein echtes Bedarfssignal und darf nicht verloren
