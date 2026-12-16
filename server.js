@@ -775,7 +775,12 @@ app.post('/api/upload-stock-lots', upload.single('file'), (req, res) => {
       });
     }
 
-    fs.writeFileSync(STOCK_LOTS_FILE, JSON.stringify({ updatedAt: new Date().toISOString(), lots }, null, 2));
+    // statusColumnMissing (David-Vorgabe 16.12.2026): fehlt die Status-Spalte
+    // im Export komplett, hätte jede Charge sonst status:'' und würde über
+    // isLotStatusUnknown zwar korrekt ausgeschlossen, aber nur als viele
+    // Einzelwarnungen sichtbar — dieses Flag erlaubt stattdessen einen
+    // einzigen, eindeutigen Hinweis (siehe collectStatusWarnings).
+    fs.writeFileSync(STOCK_LOTS_FILE, JSON.stringify({ updatedAt: new Date().toISOString(), statusColumnMissing: iStatus === -1, lots }, null, 2));
     res.json({
       ok: true,
       skuCount: Object.keys(lots).length,
@@ -1850,30 +1855,49 @@ function isLotPlanned(l) {
   return UNCONFIRMED_LOT_STATUSES.has((l.status || '').trim().toLowerCase());
 }
 
-// Pro SKU die abgelaufene, die gesperrte UND die nicht bestätigte (noch
-// nicht physisch vorhandene/verwendbare, siehe isLotPlanned) Menge aus dem
-// Chargen-Import (stock-lots.json), analog zum Stock-Import
+// Fehlender ODER nicht erkannter Statuswert (David-Vorgabe 16.12.2026,
+// zweite Rückmeldung: kein "fail-open" mehr — ein alter Export ohne
+// Status-Spalte, oder ein hier noch nicht erfasster MRPeasy-Statuswert,
+// darf NICHT stillschweigend als physisch verfügbar durchgehen, sondern
+// muss die Wochenproduktionsfreigabe blockieren und sichtbar gewarnt
+// werden). "Empfangen" ist weiterhin der einzige sicher bestätigte Status;
+// alle UNCONFIRMED_LOT_STATUSES sind sicher NICHT verwendbar (isLotPlanned);
+// alles andere (leer oder unbekannt) landet hier und wird separat als
+// Warnung ausgewiesen statt kommentarlos ausgeschlossen zu werden.
+function isLotStatusUnknown(l) {
+  const st = (l.status || '').trim().toLowerCase();
+  return st !== 'empfangen' && !UNCONFIRMED_LOT_STATUSES.has(st);
+}
+
+// Pro SKU die abgelaufene, die gesperrte, die nicht bestätigte (isLotPlanned)
+// UND die Menge mit fehlendem/unbekanntem Status (isLotStatusUnknown) aus
+// dem Chargen-Import (stock-lots.json), analog zum Stock-Import
 // (/api/upload-stock): "Amazon FBA" wird komplett ignoriert (keine
 // Chargen-Sicht bei Amazon möglich, Sellerboard liefert keine MHD-Daten),
 // alles andere (Main site, "Transit Amazon" falls doch noch im Export,
 // Lagerorte etc.) zählt als Main-Bestand. Gesperrte Chargen (isLotBlocked)
 // sind separat ausgewiesen, weil sie nicht abgelaufen sein müssen
 // (David-Vorgabe 28.11.2026: gesperrte Bestände dürfen nicht automatisch
-// reserviert/verplant werden). Eine nicht bestätigte Charge (isLotPlanned)
-// wird VOR den anderen beiden Prüfungen aussortiert — der Status
-// entscheidet unabhängig vom (bei einer solchen Charge ohnehin meist
-// leeren) Verfallsdatum oder Lagerort.
+// reserviert/verplant werden). Eine nicht bestätigte oder statusunbekannte
+// Charge wird VOR den anderen beiden Prüfungen aussortiert — nur eine
+// Charge mit Status "Empfangen" durchläuft überhaupt noch die Verfalls-/
+// Sperrlager-Prüfung.
 function computeExpiredStockMaps() {
   const lots  = (loadStockLots().lots) || {};
   const today = new Date(); today.setHours(0, 0, 0, 0);
   const main = {};
   const blocked = {};
   const planned = {};
+  const unknown = {};
   for (const [sku, lotArr] of Object.entries(lots)) {
     for (const l of lotArr) {
       if (l.standort === 'Amazon FBA') continue;
       if (isLotPlanned(l)) {
         planned[sku] = (planned[sku] || 0) + (l.verfuegbar || 0);
+        continue;
+      }
+      if (isLotStatusUnknown(l)) {
+        unknown[sku] = (unknown[sku] || 0) + (l.verfuegbar || 0);
         continue;
       }
       if (isLotBlocked(l) && !isLotExpired(l, today)) {
@@ -1884,19 +1908,52 @@ function computeExpiredStockMaps() {
       main[sku] = (main[sku] || 0) + (l.verfuegbar || 0);
     }
   }
-  return { main, blocked, planned };
+  return { main, blocked, planned, unknown };
 }
 
 // Zentrale, von jeder Verbrauchsstelle (Wochenplanung UND die älteren
 // Einzelansichten FBA-Planung/Aktive Artikel/Lagerbestand) gemeinsam
 // genutzte Bereinigung des MRPeasy-"Verfügbar"-Werts um abgelaufene,
-// gesperrte und geplante (noch nicht physisch vorhandene) Mengen. Kein
-// Floor bei 0: ein negativer Rest ist ein echtes, bereits bestätigtes
-// Bedarfssignal (offener, ungedeckter Kundenauftrag) und darf nicht
-// verloren gehen — jede Verwendungsstelle klemmt ihr eigenes Endergebnis
-// (rawNeed, buyKg, sendableNow, …) ohnehin schon selbst auf 0.
+// gesperrte, geplante (noch nicht physisch vorhandene) UND statusunbekannte
+// Mengen. Kein Floor bei 0: ein negativer Rest ist ein echtes, bereits
+// bestätigtes Bedarfssignal (offener, ungedeckter Kundenauftrag) und darf
+// nicht verloren gehen — jede Verwendungsstelle klemmt ihr eigenes
+// Endergebnis (rawNeed, buyKg, sendableNow, …) ohnehin schon selbst auf 0.
 function excludedStockOf(expiredStock, sku) {
-  return (expiredStock.main[sku] || 0) + (expiredStock.blocked[sku] || 0) + (expiredStock.planned[sku] || 0);
+  return (expiredStock.main[sku] || 0) + (expiredStock.blocked[sku] || 0)
+    + (expiredStock.planned[sku] || 0) + (expiredStock.unknown[sku] || 0);
+}
+
+// Sichtbare Warnliste für fehlenden/unbekannten Chargenstatus (David-Vorgabe
+// 16.12.2026): statt den Bestand nur still auszuschließen, wird hier ein
+// eindeutiger Hinweis für die Wochenproduktionsfreigabe zusammengestellt —
+// sowohl pro betroffener Charge als auch, besonders wichtig, als ein einziger
+// klarer Treffer, wenn im Chargen-Export die Status-Spalte komplett fehlt
+// (iStatus === -1 beim Upload, siehe /api/upload-stock-lots) — DAS ist der
+// häufigste praktische Fall (alter Export-Typ) und verdient einen eigenen,
+// nicht in hunderten Einzelzeilen untergehenden Hinweis.
+function collectStatusWarnings() {
+  const stockLotsData = loadStockLots();
+  const lots = stockLotsData.lots || {};
+  const perLot = [];
+  for (const [sku, lotArr] of Object.entries(lots)) {
+    for (const l of lotArr) {
+      if (l.standort === 'Amazon FBA') continue;
+      if (isLotStatusUnknown(l)) {
+        perLot.push({ sku, charge: l.charge || '', verfuegbar: l.verfuegbar || 0, status: l.status || '(leer)' });
+      }
+    }
+  }
+  return {
+    statusSpalteFehltKomplett: !!stockLotsData.statusColumnMissing,
+    anzahlChargenMitUnbekanntemStatus: perLot.length,
+    chargen: perLot,
+    hinweis: perLot.length > 0
+      ? (stockLotsData.statusColumnMissing
+          ? `Der zuletzt hochgeladene Chargen-Export enthält keine Status-Spalte — alle ${perLot.length} Chargen-Mengen wurden sicherheitshalber NICHT als verfügbar gezählt. Bitte aktuellen MRPeasy-Chargen-Export (mit Status-Spalte) erneut hochladen.`
+          : `${perLot.length} Charge(n) mit fehlendem/unbekanntem Status gefunden und sicherheitshalber NICHT als verfügbar gezählt. Bitte Chargenstatus in MRPeasy prüfen.`)
+      : null,
+  };
 }
 
 app.post('/api/upload-purchase-orders', upload.single('file'), (req, res) => {
@@ -3860,6 +3917,7 @@ app.get('/api/wochenplanung', async (req, res) => {
   try {
     const days = parseInt(req.query.days) || null;
     const data = await buildWochenplanungData(days);
+    data.statusWarnungen = collectStatusWarnings();
     res.json(data);
   } catch (e) {
     console.error(e);
@@ -4072,10 +4130,21 @@ app.get('/api/export/cowork-plan', async (req, res) => {
       id: `${planId}-EIMER-${e.familyKey}`, ...e,
     }));
 
+    // Statuswarnung (David-Vorgabe 16.12.2026) ZUERST im Hinweistext, damit
+    // sie bei einer fehlenden/unbekannten Chargenstatus-Spalte nicht in den
+    // sonstigen Hinweisen zum Cowork-Lauf untergeht — genau hier wird die
+    // Wochenproduktionsfreigabe (Ⓦ) tatsächlich ausgeführt.
+    const statusWarnungen = collectStatusWarnings();
+    const hinweisTeile = [
+      'Vorschlag zur Freigabe — vor dem Anlegen in MRPeasy David zeigen. In produktionsbacklog: offeneMoNummern NIE erneut anlegen, nur neuAnzulegenStk ist tatsächlich neu.',
+    ];
+    if (statusWarnungen.hinweis) hinweisTeile.unshift('⚠ ' + statusWarnungen.hinweis);
+
     res.json({
       planId,
       weekOf,
-      hinweis: 'Vorschlag zur Freigabe — vor dem Anlegen in MRPeasy David zeigen. In produktionsbacklog: offeneMoNummern NIE erneut anlegen, nur neuAnzulegenStk ist tatsächlich neu.',
+      hinweis: hinweisTeile.join(' '),
+      statusWarnungen,
       produktionsbacklog,
       fbaSendeplan,
       absatzdaten,
