@@ -1793,6 +1793,9 @@ app.post('/api/upload-sellerboard-shipments', upload.single('file'), (req, res) 
 // Stati werden ignoriert. Menge = kg (ERP speichert Rohware in kg).
 
 const OFFENE_PO_STATI = new Set(['Bestellt', 'Neue Bestellung', 'Verschickt']);
+// Zeilenstatus (zweite "Status"-Spalte): bereits empfangene Zeilen eines noch
+// offenen (teilempfangenen) PO sind Lagerbestand, kein Zulauf (18.12.2026).
+const istZeileEmpfangen = s => (s || '').trim() === 'Empfangen';
 
 // Erw. Lieferdatum als "DD.MM.YYYY" — Parsing für Überfälligkeits-Check
 function parseDeDate(s) {
@@ -1975,11 +1978,12 @@ app.post('/api/upload-purchase-orders', upload.single('file'), (req, res) => {
     const iMenge    = idx('Menge');
     const iLiefdat  = idx('Erw. Lieferdatum');
     const iLieferant = idx('Lieferant');
-    // Zwei "Status"-Spalten — erste ist der Zeilenstatus
-    let iStatus = -1;
-    for (let i = 0; i < headers.length; i++) {
-      if (headers[i] === 'Status') { iStatus = i; break; }
-    }
+    // Zwei "Status"-Spalten — erste ist der Bestellstatus (PO), letzte der
+    // Zeilenstatus (Angefordert/Geplant/Empfangen; am echten Export geprüft
+    // 18.12.2026). Teilempfangene POs bleiben "Bestellt", ihre empfangenen
+    // Zeilen stehen aber schon im Lager → Zeilenstatus "Empfangen" überspringen.
+    const iStatus      = headers.indexOf('Status');
+    const iZeilenStatus = headers.lastIndexOf('Status');
 
     if (iSku === -1 || iMenge === -1) return res.status(400).json({ error: 'Unbekanntes Format' });
 
@@ -1996,6 +2000,7 @@ app.post('/api/upload-purchase-orders', upload.single('file'), (req, res) => {
       const cols   = rows[i];
       const status = iStatus >= 0 ? cols[iStatus] : '';
       if (!OFFENE_PO_STATI.has(status)) continue;
+      if (iZeilenStatus > iStatus && istZeileEmpfangen(cols[iZeilenStatus])) continue;
 
       const sku      = cols[iSku];
       const mengeRaw = pf(cols[iMenge]);

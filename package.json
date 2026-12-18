@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "test": "node test/geplant-lots.test.js"
+    "test": "node test/geplant-lots.test.js && node test/po-zeilenstatus.test.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
